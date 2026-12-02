@@ -6,7 +6,10 @@ use aipass_proxy::{Protocol, ProxyConfig, ProxyRouteConfig, ProxyTargetConfig};
 use aipass_vault::Vault;
 use reqwest::blocking::{Client, Response};
 use serde_json::{json, Value};
-use std::{net::TcpListener, time::Duration};
+use std::{
+    net::{Ipv4Addr, TcpListener, UdpSocket},
+    time::Duration,
+};
 use uuid::Uuid;
 
 struct Fixture {
@@ -18,6 +21,7 @@ struct Fixture {
     route: Uuid,
     target: Uuid,
     vault_id: Uuid,
+    _port_leases: [UdpSocket; 2],
 }
 
 fn route_draft(snapshot: &Value) -> Value {
@@ -377,12 +381,19 @@ fn snapshot_exposes_group_metadata_and_keeps_inactive_credentials_unavailable() 
     }
 }
 
-fn port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+// Keep fixture ports out of the default outbound range. A UDP lease coordinates
+// parallel tests even while a TCP listener is stopped for a restart assertion.
+fn fixture_port() -> UdpSocket {
+    for _ in 0..128 {
+        let port = 16_000 + (Uuid::new_v4().as_u128() % 12_000) as u16;
+        let address = (Ipv4Addr::LOCALHOST, port);
+        if let Ok(lease) = UdpSocket::bind(address) {
+            if TcpListener::bind(address).is_ok() {
+                return lease;
+            }
+        }
+    }
+    panic!("no available control panel fixture port");
 }
 
 #[test]
@@ -404,6 +415,7 @@ fn listener_authority_matches_browser_default_port_normalization() {
 impl Fixture {
     fn new(https: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        let port_leases = [fixture_port(), fixture_port()];
         let root = temp.path().join("vault");
         let creation =
             Vault::create(&root, &SecretString::new("panel-test-vault-password")).unwrap();
@@ -431,7 +443,7 @@ impl Fixture {
             state.proxy.lock().unwrap().set_config(
                 vault,
                 ProxyConfig {
-                    bind_addr: format!("127.0.0.1:{}", port()),
+                    bind_addr: port_leases[0].local_addr().unwrap().to_string(),
                     routes: vec![ProxyRouteConfig {
                         id: route,
                         name: "Default".into(),
@@ -477,7 +489,7 @@ impl Fixture {
             aipass_agent_protocol::ControlPanelSettings {
                 enabled: true,
                 address: "127.0.0.1".into(),
-                port: port(),
+                port: port_leases[1].local_addr().unwrap().port(),
                 https,
             },
             None,
@@ -496,6 +508,7 @@ impl Fixture {
         }
         Self {
             _temp: temp,
+            _port_leases: port_leases,
             state,
             client: client.build().unwrap(),
             url: status.url.unwrap(),
@@ -808,7 +821,8 @@ fn switching_credentials_clears_old_headers_and_survives_listener_restart() {
 
     fixture.state.control_panel.shutdown();
     ControlPanel::restore(&fixture.state);
-    assert!(fixture.state.control_panel.status().unwrap().running);
+    let restarted = fixture.state.control_panel.status().unwrap();
+    assert!(restarted.running, "{restarted:?}");
     assert_eq!(fixture.get(&cookie).status(), 401);
     assert_eq!(fixture.login(&fixture.code).status(), 200);
     session::lock_session(&fixture.state, LockReason::Manual);
@@ -928,7 +942,17 @@ fn tool_preview_is_redacted_bound_to_confirmation_and_writes_only_the_test_home(
             .status(),
         409
     );
+    let expired_tab = preview["previewId"].clone();
     let preview: Value = fixture.action(&cookie, &csrf, selection).json().unwrap();
+    let stale = fixture.action(
+        &cookie,
+        &csrf,
+        json!({"type":"tool_apply","previewId":expired_tab}),
+    );
+    assert!(!stale.status().is_success());
+    assert!(std::fs::read_to_string(&auth_file)
+        .unwrap()
+        .contains("concurrent-edit"));
     let apply = json!({"type":"tool_apply","previewId":preview["previewId"]});
     let applied = fixture.action(&cookie, &csrf, apply.clone());
     assert_eq!(applied.status(), 200, "{}", applied.text().unwrap());

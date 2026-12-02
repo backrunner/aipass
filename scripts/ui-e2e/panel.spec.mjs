@@ -61,6 +61,8 @@ test("creates, renames and deletes a group with confirmation and server readback
   await picker.fill("OpenRouter");
   await page.getByRole("option", { name: /OpenRouter Backup/ }).click();
   await button(editor, "Save").click();
+  // The saved row appears while the closing modal can still receive pointer events.
+  await expect(page.getByRole("dialog", { includeHidden: true })).toHaveCount(0);
   const group = page.getByRole("option", { name: /E2E routing/ });
   await expect(group).toBeVisible();
   await group.dblclick();
