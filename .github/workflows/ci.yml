@@ -26,6 +26,8 @@ jobs:
           node-version-file: .nvmrc
       - name: Verify Rust, Go, Python and JavaScript subscription examples
         run: python3 examples/subscription-provider/demo.py verify
+      - name: Verify isolated CLI vault and native-host workflows
+        run: node scripts/verify-cli-runtime.mjs target/debug
       - name: Run release binaries in the Linux Agent sandbox
         run: |
           python3 examples/subscription-provider/release.py native --output "${RUNNER_TEMP}/plugin-native" --agent target/debug/aipass-agent --verify-install
@@ -157,9 +159,10 @@ jobs:
         run: |
           cargo test -p aipass-desktop --lib
           cargo test -p aipass-agent autostart::
-      - name: Verify isolated proxy uninstall recovery
+      - name: Verify CLI vault workflows and isolated proxy uninstall recovery
         run: |
-          cargo build -p aipass-agent -p aipass-cli
+          cargo build -p aipass-agent -p aipass-cli -p aipass-native-host
+          node scripts/verify-cli-runtime.mjs target/debug
           node scripts/verify-proxy-uninstall.mjs target/debug
       - name: Prepare disposable updater signing key
         run: node scripts/prepare-runtime-check-build.mjs "${RUNNER_TEMP}/aipass-runtime-signing"

@@ -134,6 +134,14 @@ Newest entries last within each section.
 - **Guardrail**: never replace epoch-encrypted records before journaling the matching wrapped key. Test preparation failures, partial IO, manifest failure, interrupted unlock replay and retry after a failed password change (`sync_snapshot::tests`).
 - **Watch points**: explicit rotation, password changes, recovery, device revocation, snapshot apply/recovery and read gating.
 
+### WebDAV listings can hide existing encrypted snapshots
+
+- **Symptom** — An encoded collection appeared empty. A failed property group replaced the successful ETag.
+- **Root cause** — `crates/aipass-sync/src/webdav.rs` compared encoded base URLs to decoded hrefs and read property events without their HTTP status.
+- **Fix** — Decode the collection and href once, parse the multistatus and use successful property groups.
+- **Guardrail** — Exercise a real PROPFIND for a percent sign and non-ASCII directory, an escaped ETag, a 404 property group, an HTML response and truncated XML.
+- **Watch points** — Snapshot discovery, conditional updates and empty-directory handling. [Regression](../../../../crates/aipass-sync/src/webdav/tests.rs)
+
 ## Tool configuration writes (aipass-agent / config-writers)
 
 ### Gateway writes must preserve unidentifiable native remnants without activating them
@@ -290,6 +298,14 @@ Newest entries last within each section.
 - **Fix**: edit/add/remove by credential ID through existing Agent requests, mark site-only updates explicitly, preserve empty key arrays and share `CredentialBillingFields` with desktop. Refresh caches only from Rust's masked summary; invalidate stale entries when a successful mutation cannot return its summary.
 - **Guardrail**: verify mixed-key edit/clear/rotation, provider-only saves, last-key deletion and lock rejection in native-host, worker and popup regressions. Never construct cached summaries from plaintext mutation requests. Keep credential sections from flex-shrinking inside popup scroll containers. In the unpacked extension, fill a secondary key with a distinct mask and endpoint, check its actual destination fields, and retry after clipboard denial.
 - **Watch points**: `CredentialList.svelte`, `Popup.svelte`, `native-client.ts`, `service-worker.ts`, native-host protocol/request adapters, and desktop `ProviderDetailPane`.
+
+### A file transaction can stop while an external login is writing
+
+- **Symptom** — The first configuration file kept a partial switch when a later resource changed. Recovery could also claim a later file whose contents happened to equal the intended write.
+- **Root cause** — `crates/aipass-config-writers/src/transaction.rs` applied and rolled back the entire plan without tracking which writes it reached.
+- **Fix** — Journal each attempted prefix under encryption, verify the preimage at each write and restore each owned postimage. Publish reference metadata once all file writes are complete. Apply and restore share the Agent commit path.
+- **Guardrail** — Interrupt the writer, change an untouched file to its planned value and reload the journal. Assert that rollback preserves it. Test a writer that installs its bytes before returning an error.
+- **Watch points** — Config files, Keychain-backed native logins, vault references and tool backup restoration. [Transaction tests](../../../../crates/aipass-config-writers/src/transaction.rs)
 
 ## Proxy credential snapshot (proxy_service / handlers)
 
@@ -589,6 +605,14 @@ Newest entries last within each section.
 - **Fix**: serialize bundle installation against startup and autostart repair with `runtime_lifecycle::RUNTIME`. Wait for in-flight startup, reject new readiness/repair attempts without blocking the native event loop, and release the update guard before failure recovery.
 - **Guardrail**: hold the runtime update guard from agent shutdown through bundle replacement and process restart. Test queued startup, watchdog rejection and failed-update recovery in `update_waits_for_existing_startup_and_rejects_watchdog_restarts`; keep ordinary background polling active in the artifact install scenarios so this race remains observable.
 - **Watch points**: desktop startup warmup, all desktop/tray readiness calls, login-agent repair and both update-install entry points.
+
+### CLI prerelease channel selection spans release pages
+
+- **Symptom** — A published beta or nightly beyond the first 100 releases could be missed.
+- **Root cause** — `crates/aipass-agent/src/updates/release.rs` selected only from the first page.
+- **Fix** — Read numbered pages on the configured release endpoint while GitHub supplies a next relation, rank versions across pages and share one deadline.
+- **Guardrail** — Serve a nightly and two betas on three pages, then assert numeric prerelease ordering and no downgrade.
+- **Watch points** — Official latest endpoint, channel filters, asset origin and digest. [Update regression](../../../../crates/aipass-agent/src/updates/release.rs)
 
 ## Tray vs UI vs agent validation
 
@@ -1330,6 +1354,42 @@ Newest entries last within each section.
 - **Fix**: Normalize completed group history before both ownership checks and transport dispatch. Preserve active calls and opaque server references. Emit text/input deltas and compare the exact portable assistant text/tool shape across protocols.
 - **Guardrail**: Run the actual proxy and Claude ACP bridge with synthetic processes through Messages/Chat/Responses, streaming and buffered, across Claude/OpenAI/Gemini and back. Assert tool context survives, unavailable owners cannot reroute approvals, Gemini signatures are restored only during their bound round, and edited text/arguments still fail continuation checks. Do not test with installed CLIs or developer credentials.
 - **Watch points**: `model_routes/history`, `forward` replayable bodies, `claude_bridge/{stream,handoff}`, `stream/chat_messages` and `claude_bridge/tests/routing`.
+
+### Failed metadata reads can look like successful writes
+
+A WebDAV property group can report an authorization or server error inside a successful HTTP 207. Propagate that error before a missing ETag can become an unconditional write. An optional property's 404 can coexist with a valid ETag. [WebDAV regression](../../../../crates/aipass-sync/src/webdav/tests.rs)
+
+A native login can change after preflight, even when the transaction only writes its companion configuration. Verify the resulting resources before recording vault metadata and restore only attempted changes on failure. [Transaction regression](../../../../crates/aipass-config-writers/src/transaction.rs)
+
+### Confirming a stale browser preview consumed its successor
+
+- **Symptom** — A second control-panel tab could lose its valid tool preview after the first submitted an outdated confirmation.
+- **Root cause** — `crates/aipass-agent/src/control_panel/sessions.rs` removed the current preview before comparing its ID.
+- **Fix** — Consume only a matching ID and expire a matching old preview.
+- **Guardrail** — Confirm an obsolete ID, apply the newer preview, verify the real configuration and reject a repeated confirmation.
+- **Watch points** — Authenticated session, target selection and one-time write confirmation. [Control panel HTTP tests](../../../../crates/aipass-agent/src/control_panel/tests.rs)
+
+### A saved group appears before its editor has finished closing
+
+- **Symptom** — The browser test saw the saved route in the list, double-clicked it and timed out waiting for the edit form.
+- **Root cause** — The Playwright trace showed pointer interception by the closing dialog during the double-click. The save response, the new row and overlay removal have separate completion points.
+- **Fix** — Wait until the previous dialog has left the DOM, including hidden roles, then double-click the saved row.
+- **Guardrail** — Exercise the create, rename, reload and delete path in both browser engines. Preserve real pointer events and verify server readback.
+- **Watch points** — Shared route group editor, modal close animation and list selection. [Browser regression](../../../../scripts/ui-e2e/panel.spec.mjs)
+
+### Native continuations share one credential identity across their lifecycle
+
+- **Symptom** — A route refresh canceled an unchanged Cursor run. Devin/Gemini could lose a late signature after a parallel tool turn.
+- **Root cause** — `subscriptions/cursor/pool.rs` compared a route digest to a combined login digest. `aipass-proxy-conversion/src/providers/devin.rs` emitted tool calls independently of their signature.
+- **Fix** — Use one binding constructor for admission and resume. Record a completed signed Devin turn under its issuing account, login, session and model, then restore native IDs before submission.
+- **Guardrail** — Return reversed parallel tool results through all three client protocols. Require zero upstream submissions after altered arguments. Test changed logins, sessions, transport and late completion after revocation.
+- **Watch points** — Route refresh, vault lock, buffered conversion and Connect trailers. [Regression guide](../../../../docs/functional-regression-tests.md)
+
+### Subscription denial and cooldown can disappear between transports
+
+The retry loop used route target IDs for cooldowns and treated a vendor denial as a candidate failure. An alias of the same credential could submit again. A converter could also turn an explicit refusal into an ordinary stop. Bind issuer waits to the configured provider entry and secret. Recheck quota before every generation. End processing on explicit policy or permission denials and keep an uncertain submitted generation on its original upstream.
+
+Use two loopback upstreams to count submissions for HTTP, SSE, Images and WebSocket failures. Remove and re-add the route, clear statistics and reopen the local SQLite database during a long cooldown. Verify another credential remains eligible. Refresh a spare account's quota while the first attempt is in flight. Exercise all buffered and streamed protocol directions. A context percentage measures occupancy and cannot supply a missing input token count. [Review and fixtures](../../../../docs/subscription-provider-review-2026-12-02.md)
 
 ## Tool integration
 

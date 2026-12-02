@@ -167,36 +167,46 @@ try {
   assert.equal(mcpReply[0].result.protocolVersion, "2024-11-05");
   assert.ok(mcpReply[1].error, "MCP accepted an unregistered capability");
   const key = "sk-aipass-platform-runtime-fixture-secret";
-  const id = run(
+  const addProvider = (title, domain, secret) => run(
     [
       "add",
       "--title",
-      "Platform fixture",
+      title,
       "--provider",
       "openai",
       "--domain",
-      "fixture.invalid",
+      domain,
       "--endpoint",
-      "https://fixture.invalid/v1",
+      `https://${domain}/v1`,
       "--interface",
       "openai-compatible",
       "--auth",
       "bearer",
     ],
-    { AIPASS_INPUT_API_KEY: key },
+    { AIPASS_INPUT_API_KEY: secret },
   ).id;
+  const id = addProvider("Platform fixture", "fixture.invalid", key);
   assert.equal(typeof id, "string");
   assert.equal(run(["list"]).length, 1);
   assert.equal(run(["search", key]).length, 1);
   assert.ok(!JSON.stringify(run(["list"])).includes(key), "List leaked a key");
   assert.equal(run(["get", id, "--field", "api_key", "--reveal"]).secret, key);
+  const secondary = "sk-aipass-secondary-runtime-fixture";
+  run(["secret", "add", id, "--label", "Secondary"], { AIPASS_INPUT_API_KEY: secondary });
+  const keys = run(["secret", "list", id]);
+  const secondaryId = keys.find(item => item.label === "Secondary")?.id;
+  assert.ok(secondaryId);
+  const revealSecondary = () => run(["get", id, "--secret-id", secondaryId, "--reveal"]).secret;
+  assert.equal(revealSecondary(), secondary);
+  assert.ok(!JSON.stringify(keys).includes(secondary));
   run(["update", id, "--title", "Updated fixture"]);
   assert.match(
     JSON.stringify(run(["get", id, "--field", "title"])),
     /Updated fixture/,
   );
   const backup = join(root, "backup.aipass-backup");
-  run(["vault", "export", "--output", backup, "--export-password", password]);
+  const exportEnv = { AIPASS_EXPORT_PASSWORD: "separate-fixture-export-password" };
+  run(["vault", "export", "--output", backup], exportEnv);
   assert.ok(
     !readFileSync(backup).includes(Buffer.from(key)),
     "Backup leaked a key",
@@ -213,6 +223,34 @@ try {
   run(["unlock"], { AIPASS_MASTER_PASSWORD: password });
   run(["delete", id, "--yes"]);
   assert.equal(run(["list"]).length, 0);
+  const activeId = addProvider("Created after export", "after-export.invalid", secondary);
+  const damaged = join(root, "damaged.aipass-backup");
+  const envelope = JSON.parse(readFileSync(backup, "utf8"));
+  const encrypted = Buffer.from(envelope.payload.ciphertext_b64, "base64");
+  assert.ok(encrypted.length > 0);
+  encrypted[0] ^= 1;
+  envelope.payload.ciphertext_b64 = encrypted.toString("base64").replace(/=+$/, "");
+  writeFileSync(damaged, JSON.stringify(envelope));
+  for (const [file, passwordEnv] of [
+    [backup, { AIPASS_EXPORT_PASSWORD: "incorrect-fixture-password" }],
+    [damaged, exportEnv],
+  ]) {
+    assert.throws(() => run(["vault", "import", "--input", file], passwordEnv));
+    assert.deepEqual(run(["list"]).map(entry => entry.id), [activeId]);
+    assert.equal(run(["get", activeId, "--field", "api_key", "--reveal"]).secret, secondary);
+  }
+  run(["vault", "import", "--input", backup], exportEnv);
+  assert.equal(run(["vault", "status"]).locked, true);
+  assert.throws(() => run(["unlock"], { AIPASS_MASTER_PASSWORD: exportEnv.AIPASS_EXPORT_PASSWORD }));
+  run(["unlock"], { AIPASS_MASTER_PASSWORD: password });
+  assert.deepEqual(run(["list"]).map(entry => entry.id), [id]);
+  assert.equal(run(["search", "Updated fixture"])[0].id, id);
+  assert.equal(revealSecondary(), secondary, "Import lost the selected secondary credential");
+  run(["vault", "rotate"]);
+  run(["lock"]);
+  run(["unlock"], { AIPASS_MASTER_PASSWORD: password });
+  assert.equal(run(["get", id, "--field", "api_key", "--reveal"]).secret, key);
+  assert.equal(revealSecondary(), secondary, "Epoch rotation changed the credential binding");
   if (process.platform === "win32") {
     // Exercise real per-user Run registration, idempotence, stop/start and
     // removal. This fixture has a unique vault and restores browser registry.
@@ -235,17 +273,18 @@ try {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) scan(path);
-      else if (entry.isFile())
-        assert.ok(
-          !readFileSync(path).includes(Buffer.from(key)),
-          `Plaintext key in ${path}`,
-        );
+      else if (entry.isFile()) {
+        const bytes = readFileSync(path);
+        for (const secret of [key, secondary])
+          assert.ok(!bytes.includes(Buffer.from(secret)), `Plaintext key in ${path}`);
+      }
     }
   };
+  assert.ok(!readFileSync(backup).includes(Buffer.from(secondary)));
   for (const directory of [vault, sync, join(root, "logs")])
     if (existsSync(directory)) scan(directory);
   console.log(
-    "CLI runtime passed: create, CRUD, search, reveal, encrypted backup, folder sync, lock/unlock, Native Messaging ping, MCP stdio/denial, plaintext scan" + (process.platform === "win32" ? ", per-user Agent login registration/stop/start/uninstall" : ""),
+    "CLI runtime passed: create, CRUD, search, exact credential reveal, encrypted export/import, wrong-password and damaged-backup recovery, epoch rotation, folder sync, lock/unlock, Native Messaging ping, MCP stdio/denial, plaintext scan" + (process.platform === "win32" ? ", per-user Agent login registration/stop/start/uninstall" : ""),
   );
   complete = true;
 } catch (error) {
