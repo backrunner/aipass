@@ -371,7 +371,23 @@ jobs:
           xcrun stapler validate "${updater_app}"
 
       - name: Verify signed artifact startup and update restart
-        run: node scripts/verify-macos-runtime.mjs release-artifacts runtime-check-reports
+        env:
+          CHANNEL: ${{ needs.resolve-release.outputs.channel }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set -- release-artifacts runtime-check-reports
+          if [[ "$CHANNEL" == "official" ]]; then
+            prior="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+            directory="$(mktemp -d "${RUNNER_TEMP}/aipass-previous.XXXXXX")"
+            trap 'rm -rf "$directory"' EXIT
+            gh release download "$prior" -p AIPass.app.tar.gz -D "$directory"
+            tar -xzf "$directory/AIPass.app.tar.gz" -C "$directory"
+            codesign --verify --deep --strict "$directory/AIPass.app"
+            spctl --assess --type execute "$directory/AIPass.app"
+            set -- "$@" "$directory/AIPass.app"
+          fi
+          node scripts/verify-macos-runtime.mjs "$@"
 
       - name: Upload runtime diagnostics
         if: always()
@@ -673,7 +689,7 @@ jobs:
               --verify-tag \
               --title "AIPass ${RELEASE_TAG}" \
               --generate-notes \
-              --notes "Thanks to all developers who contributed to this release. The changelog below credits the merged pull requests and their authors. Signed and notarized macOS desktop artifacts, updater manifest, CLI archives, and extension package. The publish step rewrites latest.json to point at this release and publishes it on the ${{ needs.resolve-release.outputs.channel }} channel."
+              --notes "Thanks to all developers who contributed to this release. The changelog below credits the merged pull requests and their authors. Signed and notarized macOS desktop artifacts, updater manifest, CLI archives, and extension package. Checksums cover the updater manifest, packages, signatures and software bill of materials."
           fi
 
       - name: Validate updater manifest and publish
@@ -714,76 +730,13 @@ jobs:
               release_id: release.id,
               per_page: 100,
             });
-            const assetsByName = new Map(assets.map((asset) => [asset.name, asset]));
-
-            const updaterAsset = assetsByName.get('latest.json');
-            if (!updaterAsset) {
-              core.setFailed('latest.json was not uploaded');
-              return;
-            }
-
-            const response = await github.request(
-              'GET /repos/{owner}/{repo}/releases/assets/{asset_id}',
-              {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                asset_id: updaterAsset.id,
-                headers: { accept: 'application/octet-stream' },
-              },
-            );
-            const manifest = JSON.parse(Buffer.from(response.data).toString('utf8'));
-            const downloadBase = [
-              'https://github.com',
-              context.repo.owner,
-              context.repo.repo,
-              'releases/download',
+            const { pathToFileURL } = require('node:url');
+            const { resolve } = require('node:path');
+            const { validateReleaseAssets } = await import(pathToFileURL(resolve('scripts/validate-release-assets.mjs')).href);
+            await validateReleaseAssets('release-artifacts', assets, {
+              repository: `${context.repo.owner}/${context.repo.repo}`,
               tag,
-            ].join('/');
-
-            for (const [platform, entry] of Object.entries(manifest.platforms ?? {})) {
-              const fileName = entry.url ? decodeURIComponent(entry.url.split('/').pop()) : '';
-              const asset = assetsByName.get(fileName);
-              if (!asset) {
-                core.setFailed(`Updater platform ${platform} references missing asset ${fileName}`);
-                return;
-              }
-              entry.url = `${downloadBase}/${encodeURIComponent(asset.name)}`;
-            }
-
-            const requiredPlatforms = [
-              'darwin-aarch64',
-              'darwin-x86_64',
-              ...['aarch64', 'x86_64'].flatMap(arch =>
-                ['appimage', 'deb', 'rpm'].map(format => `linux-${arch}-${format}`)),
-            ];
-            const missing = requiredPlatforms.filter((platform) => {
-              const entry = manifest.platforms?.[platform];
-              return !entry?.url?.startsWith(`${downloadBase}/`) || !entry?.signature;
-            });
-
-            if (manifest.version !== process.env.VERSION || missing.length > 0) {
-              core.setFailed(
-                `Invalid latest.json: version=${manifest.version}, missing=${missing.join(', ') || 'none'}`,
-              );
-              return;
-            }
-
-            const manifestData = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
-            await github.rest.repos.deleteReleaseAsset({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              asset_id: updaterAsset.id,
-            });
-            await github.rest.repos.uploadReleaseAsset({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: release.id,
-              name: 'latest.json',
-              data: manifestData,
-              headers: {
-                'content-type': 'application/json',
-                'content-length': manifestData.length,
-              },
+              version: process.env.VERSION,
             });
 
             await github.rest.repos.updateRelease({

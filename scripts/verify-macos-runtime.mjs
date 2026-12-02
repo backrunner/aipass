@@ -163,6 +163,7 @@ function collectCrashReports(root, output, started) {
 
 async function scenario({
   app,
+  expectedExecutableHash,
   archive,
   signature,
   mode,
@@ -191,7 +192,7 @@ async function scenario({
       readFileSync(binary).includes(Buffer.from("desktop.runtime_check.ready")),
       "Artifact does not support isolated runtime verification",
     );
-    const originalHash = digest(binary);
+    report.initialExecutableHash = digest(binary);
     const proxyFixture = await createProxyFixture(join(copy, "Contents/Resources"), root);
     let preservedProxyFiles;
     try {
@@ -351,9 +352,10 @@ async function scenario({
     const result = JSON.parse(read(resultPath));
     report.result = result;
     verifyResult(result, read(join(root, "logs/desktop.log")), mode, version);
+    report.installedExecutableHash = digest(binary);
     assert.equal(
-      digest(binary),
-      originalHash,
+      report.installedExecutableHash,
+      expectedExecutableHash,
       "Installed executable differs from the signed input artifact",
     );
     if (mode !== "startup") {
@@ -427,10 +429,10 @@ async function main() {
     "darwin",
     "Runtime artifact validation requires macOS",
   );
-  const [inputArg, reportArg] = process.argv.slice(2);
+  const [inputArg, reportArg, previousArg] = process.argv.slice(2);
   assert.ok(
     inputArg && reportArg,
-    "Usage: node scripts/verify-macos-runtime.mjs <artifact directory or .app> <report directory>",
+    "Usage: node scripts/verify-macos-runtime.mjs <artifact directory or .app> <report directory> [previous official .app]",
   );
   const input = resolve(inputArg);
   const reportDir = resolve(reportArg);
@@ -479,14 +481,16 @@ async function main() {
         "DMG and updater contain different executables",
       );
     }
-    const version = run("/usr/bin/plutil", [
+    const appVersion = bundle => run("/usr/bin/plutil", [
       "-extract",
       "CFBundleShortVersionString",
       "raw",
       "-o",
       "-",
-      join(app, "Contents/Info.plist"),
+      join(bundle, "Contents/Info.plist"),
     ]);
+    const version = appVersion(app);
+    const expectedExecutableHash = digest(join(updaterApp, "Contents/MacOS/aipass-desktop"));
     const cases = [
       { name: "dmg-main-startup", app, mode: "startup", target: "main" },
       {
@@ -518,8 +522,16 @@ async function main() {
           ]
         : []),
     ];
+    if (previousArg) {
+      assert.ok(archive, "A cross-version installation requires the signed updater archive");
+      const previous = resolve(previousArg);
+      summary.previousVersion = appVersion(previous);
+      assert.notEqual(summary.previousVersion, version, "Expected a different starting version");
+      assert.notEqual(digest(join(previous, "Contents/MacOS/aipass-desktop")), expectedExecutableHash);
+      cases.push({ name: "previous-release-install-restart", app: previous, mode: "install", target: "main" });
+    }
     for (const entry of cases) {
-      await scenario({ ...entry, archive, signature, version, reportDir });
+      await scenario({ ...entry, expectedExecutableHash, archive, signature, version, reportDir });
       summary.scenarios.push(entry.name);
     }
     summary.ok = true;

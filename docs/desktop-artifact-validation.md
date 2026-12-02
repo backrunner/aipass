@@ -99,6 +99,8 @@ do not use `continue-on-error` or accept a log marker as a substitute for a live
 responsive restarted process. Local validation runs only on macOS; GitHub Actions
 is responsible for its configured Linux jobs.
 
+Official macOS releases also install the signed update over a disposable copy of the previous public release. Supply that extracted app as the third argument to `scripts/verify-macos-runtime.mjs`. The check compares the restarted executable with the new signed archive and preserves the existing proxy configuration and recovery receipt.
+
 ## Linux artifacts
 
 Linux release jobs build Deb, RPM and AppImage for aarch64 and x86_64. Verify all

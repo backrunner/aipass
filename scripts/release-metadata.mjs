@@ -15,14 +15,6 @@ if (artifactFiles.length === 0) {
   throw new Error(`No release artifacts found in ${artifactDir}`);
 }
 
-const checksumLines = [];
-for (const file of artifactFiles) {
-  const bytes = await readFile(file);
-  const checksum = createHash("sha256").update(bytes).digest("hex");
-  checksumLines.push(`${checksum}  ${relative(artifactDir, file)}`);
-}
-await writeFile(checksumsPath, `${checksumLines.join("\n")}\n`);
-
 const sbom = {
   bomFormat: "CycloneDX",
   specVersion: "1.5",
@@ -43,6 +35,12 @@ const sbom = {
 };
 
 await writeFile(sbomPath, `${JSON.stringify(sbom, null, 2)}\n`);
+const checksumLines = [];
+for (const file of [...artifactFiles, sbomPath].sort()) {
+  const checksum = createHash("sha256").update(await readFile(file)).digest("hex");
+  checksumLines.push(`${checksum}  ${relative(artifactDir, file)}`);
+}
+await writeFile(checksumsPath, `${checksumLines.join("\n")}\n`);
 console.log(`Wrote ${relative(process.cwd(), checksumsPath)} and ${relative(process.cwd(), sbomPath)}.`);
 
 async function listFiles(dir) {
