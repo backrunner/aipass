@@ -94,14 +94,14 @@ fn degraded_targets_follow_stable_targets_and_recovery_is_exclusive() {
     mark_failure(&proxy.state, primary, &route.config.retry);
     mark_failure(&proxy.state, primary, &route.config.retry);
     expire_circuit(&proxy.state, primary);
-    let permit = RecoveryPermit::acquire(&proxy.state, primary).unwrap();
-    assert!(RecoveryPermit::acquire(&proxy.state, primary).is_none());
+    let permit = RecoveryPermit::acquire(&proxy.state, &route.targets[0]).unwrap();
+    assert!(RecoveryPermit::acquire(&proxy.state, &route.targets[0]).is_none());
     assert!(select_route_targets(&proxy.state, &route)
         .iter()
         .all(|t| t.config.id != primary));
     // Cancellation frees the slot, but is not evidence of recovery.
     drop(permit);
-    assert!(RecoveryPermit::acquire(&proxy.state, primary).is_some());
+    assert!(RecoveryPermit::acquire(&proxy.state, &route.targets[0]).is_some());
     assert!(
         proxy
             .status()
@@ -346,8 +346,9 @@ async fn held_request_does_not_bypass_a_blacklist_before_its_budget_expires() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(circuit_open(&proxy.state, id));
     expire_circuit(&proxy.state, id);
-    let permit = RecoveryPermit::acquire(&proxy.state, id).unwrap();
-    assert!(RecoveryPermit::acquire(&proxy.state, id).is_none());
+    let target = proxy.state.config.read().unwrap().routes[0].targets[0].clone();
+    let permit = RecoveryPermit::acquire(&proxy.state, &target).unwrap();
+    assert!(RecoveryPermit::acquire(&proxy.state, &target).is_none());
     drop(permit);
     server.abort();
 }

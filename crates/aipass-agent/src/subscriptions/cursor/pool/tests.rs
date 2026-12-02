@@ -16,7 +16,7 @@ fn parked_runs_are_revoked_on_proxy_change_without_a_live_request_adapter() {
     let (abort, cancellation) = watch::channel(false);
     let entry = Arc::new(Entry {
         owner,
-        binding: format!("{:x}", Sha256::digest(b"test-key")),
+        binding: crate::subscriptions::binding::for_account("test-key", Some(Id::new_v4())),
         session: "parked".into(),
         context: [0; 32],
         outbound: None,
@@ -34,6 +34,10 @@ fn parked_runs_are_revoked_on_proxy_change_without_a_live_request_adapter() {
         }),
     });
     let mut pool = Pool::default();
+    let call_id = format!("call_aipass_cursor_{}", Id::new_v4());
+    let result = json!({"messages":[{"role":"tool","tool_call_id":call_id,"content":"done"}]});
+    pool.calls
+        .insert(call_id, (owner, entry.binding.clone(), Instant::now()));
     pool.entries.insert(Id::new_v4(), entry);
     let mut target = ResolvedTarget {
         config: serde_json::from_value(json!({"id":owner,"providerEntryId":Id::new_v4(),"secretId":"primary","label":"cursor","baseUrl":"https://cursor.com","authScheme":"bearer","group":null,"priority":0,"enabled":true})).unwrap(),
@@ -41,6 +45,14 @@ fn parked_runs_are_revoked_on_proxy_change_without_a_live_request_adapter() {
         profile: aipass_proxy::ProviderProfile::Generic, upstream_proxy: None,
         quota: vec![], model_override: None, max_concurrent_requests: None, supports_websockets: false,
     };
+    assert_eq!(
+        pool.history_owner(&result, std::slice::from_ref(&target))
+            .unwrap(),
+        Some(owner)
+    );
+    let mut rotated = target.clone();
+    rotated.api_key = "replaced-key".into();
+    assert!(pool.history_owner(&result, &[rotated]).is_err());
     pool.retain_targets(&[&target]);
     assert_eq!(pool.entries.len(), 1);
     assert!(!*cancellation.borrow());
@@ -203,7 +215,17 @@ async fn one_native_http2_run_survives_tool_result_and_validates_the_returned_hi
         assert!(validate(&entry.state.lock().unwrap(),&changed).is_err());
         changed=next.clone();changed["messages"][1]["tool_calls"][0]["function"]["name"]=json!("shell");
         assert!(validate(&entry.state.lock().unwrap(),&changed).is_err());
-        validate(&entry.state.lock().unwrap(),&next).unwrap();
+        let (mut caller, _, _) = crate::subscriptions::tests::context(Client::builder().no_proxy().build().unwrap());
+        caller.session_binding = entry.binding.clone();
+        for other_session in ["another-session", ""] {
+            caller.session = other_session.into();
+            assert!(entry.reserve(&caller, context(&next, "m"), &next).is_err());
+        }
+        caller.session = entry.session.clone();
+        caller.session_binding = "replaced-login".into();
+        assert!(entry.reserve(&caller, context(&next, "m"), &next).is_err());
+        caller.session_binding = entry.binding.clone();
+        assert!(entry.reserve(&caller, context(&next, "m"), &next).unwrap());
         assert_eq!(requests.load(Ordering::SeqCst),1);
         let (tx,mut rx)=mpsc::channel(16);
         entry.commands.send(Turn {body:next,output:tx}).await.unwrap();

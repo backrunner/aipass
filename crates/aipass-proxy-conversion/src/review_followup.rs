@@ -472,3 +472,96 @@ fn explicit_failures_with_missing_details_still_deliver_non_null_errors() {
         }
     }
 }
+
+#[test]
+fn policy_stop_survives_all_buffered_and_streaming_protocol_pairs() {
+    let messages =
+        json!({"type":"message","role":"assistant","content":[],"stop_reason":"refusal"});
+    let chat = json!({"choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}]});
+    let responses = json!({"id":"resp_filtered","object":"response","status":"incomplete","output":[],"incomplete_details":{"reason":"content_filter"}});
+    for (from, body, frames) in [
+        (
+            AM,
+            messages,
+            vec![
+                json!({"type":"message_start","message":{"id":"msg_filtered","content":[]}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"refusal"}}),
+                json!({"type":"message_stop"}),
+            ],
+        ),
+        (
+            CC,
+            chat,
+            vec![json!({"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]})],
+        ),
+        (
+            RS,
+            responses.clone(),
+            vec![json!({"type":"response.incomplete","response":responses})],
+        ),
+    ] {
+        for to in [AM, CC, RS].into_iter().filter(|to| *to != from) {
+            let buffered = BuiltinConversionPlugin
+                .convert_response(from, to, body.clone())
+                .unwrap();
+            let mut converter = StreamConverter::new(from, to).unwrap();
+            let mut output = Vec::new();
+            for frame in &frames {
+                output.extend(converter.push_event(&format!("data: {frame}\n\n")).unwrap());
+            }
+            output.extend(converter.finish().unwrap());
+            let output = events(output);
+            let (field, stream_field, expected) = match to {
+                AM => ("/stop_reason", "/delta/stop_reason", "refusal"),
+                CC => (
+                    "/choices/0/finish_reason",
+                    "/choices/0/finish_reason",
+                    "content_filter",
+                ),
+                RS => (
+                    "/incomplete_details/reason",
+                    "/response/incomplete_details/reason",
+                    "content_filter",
+                ),
+            };
+            assert_eq!(
+                buffered.pointer(field),
+                Some(&json!(expected)),
+                "{from:?} -> {to:?}"
+            );
+            assert!(
+                output
+                    .iter()
+                    .any(|event| event.pointer(stream_field) == Some(&json!(expected))),
+                "{from:?} -> {to:?}: {output:?}"
+            );
+            if to == RS {
+                assert_eq!(buffered["status"], "incomplete");
+                assert_eq!(output.last().unwrap()["type"], "response.incomplete");
+            }
+        }
+    }
+}
+#[test]
+fn steering_between_parallel_tool_results_stays_on_a_native_responses_route() {
+    use crate::{BuiltinConversionPlugin, ConversionError, ConversionPlugin, ProxyProtocol::*};
+    use serde_json::json;
+    let mut input = vec![
+        json!({"type":"function_call","call_id":"a","name":"read","arguments":"{}"}),
+        json!({"type":"function_call","call_id":"b","name":"read","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"b","output":"result b"}),
+        json!({"role":"user","content":"cancel the remaining operation"}),
+        json!({"type":"function_call_output","call_id":"a","output":"result a"}),
+    ];
+    let payload = json!({"model":"model","input":input});
+    let convert = |to, input| BuiltinConversionPlugin.convert_request(OpenAiResponses, to, input);
+    assert_eq!(convert(OpenAiResponses, payload.clone()).unwrap(), payload);
+    input.swap(3, 4);
+    for to in [OpenAiChatCompletions, AnthropicMessages] {
+        assert!(matches!(
+            convert(to, payload.clone()),
+            Err(ConversionError::UnsupportedFeature { .. })
+        ));
+        assert!(convert(to, json!({"model":"model","input":input})).is_ok());
+    }
+}

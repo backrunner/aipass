@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 
 mod allowance;
 mod antigravity;
+pub(crate) mod binding;
 mod cline;
 mod device;
 mod gateways;
@@ -107,6 +108,13 @@ impl Adapter {
         proxy: Option<&UpstreamProxyConfig>,
         plugin: Option<crate::provider_plugins::Launch>,
     ) -> Result<Self> {
+        Self::start_with_history(proxy, plugin, None)
+    }
+    pub(crate) fn start_with_history(
+        proxy: Option<&UpstreamProxyConfig>,
+        plugin: Option<crate::provider_plugins::Launch>,
+        devin_history: Option<devin::history::History>,
+    ) -> Result<Self> {
         let (finished, completion) = plugin.as_ref().map(|_| std::sync::mpsc::channel()).unzip();
         let client = transport(proxy)?;
         let (input, rx) = mpsc::channel(8);
@@ -143,6 +151,7 @@ impl Adapter {
                         feedback: Default::default(),
                         policy: Default::default(),
                         history_owner: None,
+                        devin_history,
                         session_binding: String::new(),
                         cancellation: cancelled.clone(),
                         refreshing,
@@ -213,6 +222,7 @@ struct Context {
     feedback: feedback::Feedback,
     policy: aipass_agent_protocol::SubscriptionPolicy,
     history_owner: Option<uuid::Uuid>,
+    devin_history: Option<devin::history::History>,
     session_binding: String,
     cancellation: watch::Receiver<bool>,
     refreshing: watch::Sender<bool>,
@@ -438,8 +448,12 @@ impl Context {
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                if matches!(self.provider.as_str(), "qoder" | "qoder-cn") {
-                    // Qoder derives a stable fallback from the request's opening.
+                if matches!(
+                    self.provider.as_str(),
+                    "qoder" | "qoder-cn" | "devin" | "cursor"
+                ) {
+                    // Qoder derives an opening key. Devin and Cursor identify
+                    // anonymous continuations by their issued tool call IDs.
                     String::new()
                 } else {
                     uuid::Uuid::new_v4().to_string()
@@ -611,17 +625,18 @@ impl Context {
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|v| json!([k.as_str(), v])))
             .collect();
-        if status == 401 {
-            let mut stream = response.bytes_stream();
-            let mut body = Vec::new();
-            while let Some(bytes) = stream.next().await {
-                let bytes = bytes.map_err(|_| "subscription response interrupted")?;
-                if body.len() + bytes.len() > 64 * 1024 {
-                    return Err("subscription error exceeds limit".into());
-                }
-                body.extend_from_slice(&bytes);
-            }
-            let _ = self.refused(&body).await;
+        if status == 401
+            || (status == 400 && matches!(self.provider.as_str(), "qoder" | "qoder-cn"))
+        {
+            let body = read_bytes(response, 64 * 1024).await?;
+            let status = if status == 401 {
+                let _ = self.refused(&body).await;
+                status
+            } else if qoder::refused_content(&body) {
+                406
+            } else {
+                status
+            };
             self.headers(status, json!(headers)).await?;
             self.data(&body).await?;
             return self.emit(json!({"type":"end"})).await;

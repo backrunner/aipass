@@ -143,6 +143,7 @@ pub fn portable_subscription_call_id(id: &str) -> Option<String> {
         "toolu_aipass_claude_",
         "call_aipass_gemini_",
         "call_aipass_cursor_",
+        aipass_proxy_conversion::providers::devin::turn::PREFIX,
     ]
     .iter()
     .any(|prefix| id.starts_with(prefix))

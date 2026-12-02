@@ -1,5 +1,7 @@
 # Provider ownership and engineering checks
 
+The [December 2026 subscription review](subscription-provider-review-2026-12-02.md) covers all built-in entries, vendor access guidance, retry boundaries and protocol conversion evidence.
+
 ## Runtime and build independence
 
 Built-in provider transports live in `crates/aipass-agent/src/subscriptions`; pure wire

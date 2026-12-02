@@ -93,7 +93,7 @@ pub(super) async fn login(c: &mut Context, _method: usize) -> Result<Value> {
             "https://api.workos.com/user_management/authenticate",
             device::Fields(fields),
             d["expires_in"].as_u64().unwrap_or(300),
-            d["interval"].as_u64().unwrap_or(5) * 1000,
+            d["interval"].as_u64().unwrap_or(5).saturating_mul(1000),
         )
         .await?,
     );

@@ -10,7 +10,8 @@ pub(crate) async fn read_error(
     response: reqwest::Response,
     target: &ResolvedTarget,
     local_tokens: &[&str],
-) -> String {
+) -> UpstreamError {
+    let status = response.status();
     read_error_stream(
         Box::pin(
             response
@@ -19,15 +20,22 @@ pub(crate) async fn read_error(
         ),
         target,
         local_tokens,
+        status,
     )
     .await
+}
+
+pub(crate) struct UpstreamError {
+    pub(crate) detail: String,
+    pub(crate) denied: bool,
 }
 
 pub(crate) async fn read_error_stream(
     mut stream: UpstreamBodyStream,
     target: &ResolvedTarget,
     local_tokens: &[&str],
-) -> String {
+    status: StatusCode,
+) -> UpstreamError {
     let mut body = Vec::new();
     let result = tokio::time::timeout(Duration::from_secs(1), async {
         while let Some(chunk) = stream.next().await {
@@ -50,8 +58,9 @@ pub(crate) async fn read_error_stream(
     } else {
         error_detail(&body, target, local_tokens)
     };
+    let denied = rejection::denied(status, &body);
     body.zeroize();
-    detail
+    UpstreamError { detail, denied }
 }
 
 pub(crate) fn error_detail(bytes: &[u8], target: &ResolvedTarget, local_tokens: &[&str]) -> String {

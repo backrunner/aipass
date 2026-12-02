@@ -15,6 +15,7 @@ fn completed_native_calls_are_portable_in_all_three_protocols() {
         "toolu_aipass_claude_",
         "call_aipass_gemini_",
         "call_aipass_cursor_",
+        "call_aipass_devin_",
     ] {
         let id = format!("{prefix}fixture");
         for mut payload in [
@@ -40,6 +41,7 @@ fn unfinished_turns_permissions_and_opaque_compaction_stay_bound() {
     for payload in [
         json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_aipass_claude_pending","name":"aipass_acp_respond","input":{}}]},{"role":"user","content":"new text is not permission"}]}),
         json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","signature":"private"},{"type":"tool_use","id":"toolu_aipass_claude_pending","name":"aipass_acp_respond","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_aipass_claude_pending","content":"reply"}]},{"role":"user","content":"still awaiting completion"}]}),
+        json!({"input":[{"role":"user","content":"first"},{"type":"function_call","call_id":"call_aipass_devin_pending","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_aipass_devin_pending","output":"answer"},{"role":"user","content":"still awaiting completion"}]}),
         json!({"input":[{"type":"compaction","encrypted_content":"private"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}]}),
         json!({"input":[{"type":"item_reference","id":"private"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}]}),
         json!({"previous_response_id":"server-state","input":[{"type":"reasoning","encrypted_content":"private"},{"role":"assistant","content":"done"},{"role":"user","content":"next"}]}),

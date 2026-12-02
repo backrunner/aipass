@@ -2,6 +2,16 @@ use super::*;
 pub(crate) async fn https_fixture(
     body: Value,
 ) -> (Client, String, tokio::task::JoinHandle<String>) {
+    let (client, url, request) = https_wire_fixture(body.to_string().into_bytes()).await;
+    (
+        client,
+        url,
+        tokio::spawn(async move { String::from_utf8(request.await.unwrap()).unwrap() }),
+    )
+}
+pub(super) async fn https_wire_fixture(
+    body: Vec<u8>,
+) -> (Client, String, tokio::task::JoinHandle<Vec<u8>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let client = Client::builder()
@@ -37,8 +47,8 @@ pub(crate) async fn https_fixture(
             let n = socket.read(&mut chunk).await.unwrap();
             assert!(n > 0 && bytes.len() + n <= 64 * 1024);
             bytes.extend_from_slice(&chunk[..n]);
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&bytes[..end]).unwrap();
                 let length = headers
                     .lines()
                     .find_map(|l| {
@@ -47,23 +57,23 @@ pub(crate) async fn https_fixture(
                             .and_then(|n| n.trim().parse::<usize>().ok())
                     })
                     .unwrap_or(0);
-                if body.len() >= length {
+                if bytes.len() - end - 4 >= length {
                     break;
                 }
             }
         }
-        let body = body.to_string();
         socket
             .write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )
                 .as_bytes(),
             )
             .await
             .unwrap();
-        String::from_utf8(bytes).unwrap()
+        socket.write_all(&body).await.unwrap();
+        bytes
     });
     (client, url, handle)
 }
@@ -127,6 +137,7 @@ pub(super) fn context(client: Client) -> (Context, mpsc::Sender<Value>, mpsc::Re
             feedback: Default::default(),
             policy: Default::default(),
             history_owner: None,
+            devin_history: None,
             session_binding: String::new(),
             cancellation,
             refreshing,

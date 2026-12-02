@@ -223,13 +223,13 @@ fn plaintext_tokens_use_constant_time_comparison() {
 
 #[test]
 fn every_upstream_error_status_is_eligible_for_failover() {
-    assert!(is_retryable_status(StatusCode::BAD_REQUEST));
-    assert!(is_retryable_status(StatusCode::NOT_FOUND));
-    assert!(is_retryable_status(StatusCode::UNPROCESSABLE_ENTITY));
-    assert!(is_retryable_status(StatusCode::FORBIDDEN));
-    assert!(is_retryable_status(StatusCode::INTERNAL_SERVER_ERROR));
-    assert!(is_retryable_status(StatusCode::MOVED_PERMANENTLY));
-    assert!(!is_retryable_status(StatusCode::OK));
+    assert!(is_upstream_error_status(StatusCode::BAD_REQUEST));
+    assert!(is_upstream_error_status(StatusCode::NOT_FOUND));
+    assert!(is_upstream_error_status(StatusCode::UNPROCESSABLE_ENTITY));
+    assert!(is_upstream_error_status(StatusCode::FORBIDDEN));
+    assert!(is_upstream_error_status(StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(is_upstream_error_status(StatusCode::MOVED_PERMANENTLY));
+    assert!(!is_upstream_error_status(StatusCode::OK));
     assert!(!status_affects_circuit(StatusCode::BAD_REQUEST));
     assert!(!status_affects_circuit(StatusCode::NOT_FOUND));
     assert!(status_affects_circuit(StatusCode::UNAUTHORIZED));
@@ -1379,7 +1379,7 @@ fn retry_policy_defaults_hold_fields_for_legacy_json() {
 fn hold_on_failure_retries_with_backoff_until_upstream_recovers() {
     let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
-    // Answer 500 for the first two connections and 200 for every later one,
+    // Answer 503 for the first two connections and 200 for every later one,
     // keeping sockets open until the process ends. An abruptly closed socket
     // or an early-exiting listener can race later attempts into transport
     // errors and flake the hold loop.
@@ -1403,7 +1403,7 @@ fn hold_on_failure_retries_with_backoff_until_upstream_recovers() {
             }
             let (status, body) = if index < 2 {
                 (
-                    "HTTP/1.1 500 Internal Server Error",
+                    "HTTP/1.1 503 Service Unavailable",
                     r#"{"error":{"message":"upstream down"}}"#,
                 )
             } else {
@@ -1597,7 +1597,7 @@ async fn hold_deadline_does_not_cut_off_a_committed_stream() {
 fn hold_on_failure_waits_for_circuit_cooldown() {
     let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
-    // Answer a 500 once, then 200 for every later connection, and keep each
+    // Answer a 503 once, then 200 for every later connection, and keep each
     // socket open until the process ends. Dropping a socket right after the
     // write can race the proxy's read into a transport error, and a listener
     // that exits early turns later attempts into connect refusals; either
@@ -1622,7 +1622,7 @@ fn hold_on_failure_waits_for_circuit_cooldown() {
             }
             let (status, body) = if index == 0 {
                 (
-                    "HTTP/1.1 500 Internal Server Error",
+                    "HTTP/1.1 503 Service Unavailable",
                     r#"{"error":{"message":"upstream down"}}"#,
                 )
             } else {

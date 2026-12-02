@@ -12,6 +12,9 @@ pub(super) fn validate(
     tool_choice(payload, from, to)?;
     let incompatible = |field: &str| Err(unsupported(from, to, field));
     let present = |field: &str| source.get(field).is_some_and(|v| !v.is_null());
+    if from == RS && interleaved_tool_instruction(&payload["input"]) {
+        return incompatible("a user or developer instruction inside an unfinished tool turn");
+    }
     if from == CC {
         if let Some(n) = source.get("n").filter(|v| !v.is_null()) {
             let n = n
@@ -133,6 +136,34 @@ pub(super) fn validate(
         }
     }
     Ok(())
+}
+
+// Chat and Messages require results beside their calls. Moving a steering
+// message across a tool result changes when the user gave that instruction.
+fn interleaved_tool_instruction(input: &Value) -> bool {
+    let mut pending = std::collections::HashSet::new();
+    for item in input.as_array().into_iter().flatten() {
+        match item["type"].as_str().unwrap_or("") {
+            "function_call" | "custom_tool_call" => {
+                if let Some(id) = item["call_id"].as_str() {
+                    pending.insert(id);
+                }
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                if let Some(id) = item["call_id"].as_str() {
+                    pending.remove(id);
+                }
+            }
+            "" | "message"
+                if !pending.is_empty()
+                    && matches!(item["role"].as_str(), Some("user" | "developer" | "system")) =>
+            {
+                return true
+            }
+            _ => {}
+        }
+    }
+    false
 }
 fn parts(value: &Value, from: ProxyProtocol, to: ProxyProtocol) -> Result<(), ConversionError> {
     for part in value

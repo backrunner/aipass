@@ -8,6 +8,327 @@ const CHAT_END: &str =
     "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
 #[test]
+fn vendor_denials_and_ambiguous_posts_never_reach_the_spare_account() {
+    let policy =
+        r#"{"error":{"code":"content_policy_violation","message":"private vendor detail"}}"#;
+    for (status, content_type, payload, streaming, expected) in [
+        (
+            "400 Bad Request",
+            "application/json",
+            policy.to_string(),
+            false,
+            400,
+        ),
+        (
+            "400 Bad Request",
+            "application/json",
+            json!({"code":"DataInspectionFailed","message":"private vendor detail"}).to_string(),
+            false,
+            400,
+        ),
+        (
+            "400 Bad Request",
+            "application/json",
+            json!({"error":{"code":"data_inspection_failed","message":"private vendor detail"}})
+                .to_string(),
+            false,
+            400,
+        ),
+        ("403 Forbidden", "application/json", "{}".into(), false, 403),
+        (
+            "406 Not Acceptable",
+            "text/plain",
+            "private vendor detail".into(),
+            false,
+            406,
+        ),
+        ("200 OK", "application/json", policy.to_string(), false, 403),
+        (
+            "200 OK",
+            "text/event-stream",
+            format!("data: {policy}\n\n"),
+            true,
+            403,
+        ),
+        (
+            "500 Internal Server Error",
+            "application/json",
+            "{}".into(),
+            false,
+            502,
+        ),
+        (
+            "502 Bad Gateway",
+            "application/json",
+            "{}".into(),
+            false,
+            502,
+        ),
+        (
+            "504 Gateway Timeout",
+            "application/json",
+            "{}".into(),
+            false,
+            502,
+        ),
+    ] {
+        for silent in [false, true] {
+            let (address, primary) = mock_upstream(status, content_type, payload.clone());
+            let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut route = conversion_route(
+                "fixture",
+                CC,
+                CC,
+                vec![
+                    conversion_target(format!("http://{address}"), 0, CC),
+                    conversion_target(format!("http://{}", spare.local_addr().unwrap()), 1, CC),
+                ],
+                2,
+            );
+            route.config.retry.silent_retry = silent;
+            let proxy = super::local_proxy_review::direct_proxy(route);
+            let response = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap()
+                .post(format!("http://{}/v1/chat/completions", proxy.bind_addr))
+                .bearer_auth("fixture")
+                .json(&json!({
+                    "model":"fixture","messages":[{"role":"user","content":"test"}],"stream":streaming
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                expected,
+                "{status} streaming={streaming} silent={silent}"
+            );
+            assert!(!response.text().unwrap().contains("private vendor detail"));
+            assert!(primary.join().unwrap().0.starts_with("POST "));
+            mock_upstream::assert_no_api_request(&spare);
+            assert_eq!(proxy.state.usage.summary(|_| 0).unwrap().attempt_count, 1);
+        }
+    }
+}
+
+#[test]
+fn shared_credential_429_survives_a_route_change_and_reaches_the_client() {
+    let primary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = conversion_target(format!("http://{}", primary.local_addr().unwrap()), 0, CC);
+    let mut alias = target.clone();
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    alias.config.id = Uuid::new_v4();
+    alias.config.priority = 1;
+    alias.config.base_url = format!("http://{}", unused.local_addr().unwrap());
+    let first = std::thread::spawn(move || {
+        let (mut socket, _) = mock_upstream::accept_api_request(&primary);
+        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 172800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let proxy = super::local_proxy_review::direct_proxy(conversion_route(
+        "fixture",
+        CC,
+        CC,
+        vec![target, alias.clone()],
+        2,
+    ));
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let ask = |token| {
+        client
+            .post(format!("http://{}/v1/chat/completions", proxy.bind_addr))
+            .bearer_auth(token)
+            .json(&json!({"model":"m","messages":[]}))
+            .send()
+            .unwrap()
+    };
+    let initial = ask("fixture");
+    assert_eq!(initial.status(), 429);
+    first.join().unwrap();
+    let mut config = proxy.state.config.read().unwrap().clone();
+    config.routes = vec![conversion_route("alias", CC, CC, vec![alias], 1)];
+    proxy.update_config(config).unwrap();
+    let later = ask("alias");
+    assert_eq!(later.status(), 429);
+    assert!(
+        later.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 86400
+    );
+    mock_upstream::assert_no_api_request(&unused);
+}
+
+#[test]
+fn issuer_wait_survives_route_removal_and_a_fresh_proxy_database_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("usage.sqlite");
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = conversion_target(format!("http://{}", upstream.local_addr().unwrap()), 0, CC);
+    let mut config = RuntimeConfig::from_routes(
+        available_addr().to_string(),
+        vec![conversion_route("fixture", CC, CC, vec![target.clone()], 1)],
+    );
+    config.upstream_proxy.mode = UpstreamProxyMode::Direct;
+    let open = || Arc::new(UsageStore::open(&database).unwrap());
+    let proxy = ProxyHandle::start(config.clone(), open()).unwrap();
+    for seconds in [172800, 5] {
+        mark_rate_limited(
+            &proxy.state,
+            &target,
+            Some(Duration::from_secs(seconds)),
+            &config.routes[0].config.retry,
+        );
+    }
+    let mut empty = config.clone();
+    empty.routes.clear();
+    proxy.update_config(empty).unwrap();
+    proxy.update_config(config.clone()).unwrap();
+    assert!(
+        proxy.state.rate_limits.lock().unwrap().remaining(&target) > Duration::from_secs(86400)
+    );
+    drop(proxy);
+    config.routes[0].targets[0].config.id = Uuid::new_v4();
+    let reopened = ProxyHandle::start(config, open()).unwrap();
+    let mut other_key = target.clone();
+    other_key.config.secret_id = "independent-fixture-key".into();
+    assert!(reopened
+        .state
+        .rate_limits
+        .lock()
+        .unwrap()
+        .remaining(&other_key)
+        .is_zero());
+    reopened.state.usage.clear().unwrap();
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{}/v1/chat/completions", reopened.bind_addr))
+        .bearer_auth("fixture")
+        .json(&json!({"model":"m","messages":[]}))
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(
+        response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 86400
+    );
+    mock_upstream::assert_no_api_request(&upstream);
+    drop(reopened);
+    let store = open();
+    let connection = store.connection.lock().unwrap();
+    assert_eq!(
+        connection
+            .execute("UPDATE proxy_rate_limits SET retry_at_ms=0", [])
+            .unwrap(),
+        1
+    );
+    drop(connection);
+    let expired = rate_limit::CredentialRateLimits::load(&store).unwrap();
+    assert!(expired.remaining(&target).is_zero());
+    assert_eq!(
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM proxy_rate_limits", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn explicit_rate_limit_in_successful_json_or_sse_cools_the_account() {
+    let limited = r#"{"error":{"type":"rate_limit_error","message":"try later"}}"#;
+    for (content_type, body, streaming) in [
+        ("application/json", limited.to_owned(), false),
+        ("text/event-stream", format!("data: {limited}\n\n"), true),
+    ] {
+        let (address, primary) = mock_upstream("200 OK", content_type, body);
+        let proxy = super::local_proxy_review::direct_proxy(conversion_route(
+            "fixture",
+            CC,
+            CC,
+            vec![conversion_target(format!("http://{address}"), 0, CC)],
+            1,
+        ));
+        let response = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .post(format!("http://{}/v1/chat/completions", proxy.bind_addr))
+            .bearer_auth("fixture")
+            .json(&json!({"model":"test","messages":[],"stream":streaming}))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 429);
+        assert!(response.headers().contains_key("retry-after"));
+        assert!(primary.join().unwrap().0.starts_with("POST "));
+    }
+}
+
+#[test]
+fn quota_refresh_during_the_first_attempt_blocks_a_preselected_fallback() {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let route = conversion_route(
+        "fixture",
+        CC,
+        CC,
+        vec![
+            conversion_target(format!("http://{}", first.local_addr().unwrap()), 0, CC),
+            conversion_target(format!("http://{}", spare.local_addr().unwrap()), 1, CC),
+        ],
+        2,
+    );
+    let proxy = super::local_proxy_review::direct_proxy(route);
+    let bind = proxy.bind_addr.clone();
+    let request = std::thread::spawn(move || {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap()
+            .post(format!("http://{bind}/v1/chat/completions"))
+            .bearer_auth("fixture")
+            .json(&json!({"model":"test","messages":[]}))
+            .send()
+            .unwrap()
+    });
+    let (mut socket, _) = mock_upstream::accept_api_request(&first);
+    let mut config = proxy.state.config.read().unwrap().clone();
+    config.routes[0].targets[1].quota.push(QuotaWindow {
+        span_seconds: None,
+        model_family: None,
+        models: Some(vec!["test".into()]),
+        not_models: vec![],
+        used_basis_points: 10_000,
+        observed_at: now_unix() as u64,
+        resets_at: None,
+    });
+    proxy.update_config(config).unwrap();
+    socket
+        .write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    assert_eq!(request.join().unwrap().status(), 502);
+    mock_upstream::assert_no_api_request(&spare);
+}
+
+#[test]
 fn mistral_incompatible_reasoning_skips_without_spending_attempt_or_changing_history() {
     let skipped = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (address, backup) = mock_upstream(

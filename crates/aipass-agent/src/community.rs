@@ -20,7 +20,6 @@ use bytes::Bytes;
 use futures_util::{stream, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Digest;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -105,6 +104,7 @@ struct Inner {
     accounts: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     logins: Mutex<HashMap<Uuid, Login>>,
     codec: SubscriptionCodec,
+    devin_history: crate::subscriptions::devin::history::History,
     owners: Mutex<HashMap<Uuid, Uuid>>,
     recovery: Mutex<AuthRecovery>,
 }
@@ -145,6 +145,7 @@ impl CommunityBridge {
                 accounts: Mutex::new(HashMap::new()),
                 logins: Mutex::new(HashMap::new()),
                 codec: SubscriptionCodec::default(),
+                devin_history: Default::default(),
                 owners: Mutex::new(HashMap::new()),
                 recovery: Mutex::new(AuthRecovery::default()),
             }),
@@ -372,7 +373,11 @@ impl CommunityBridge {
         login_digest: Option<&str>,
     ) -> Result<Adapter, String> {
         if !crate::provider_plugins::is_plugin(provider) {
-            return Adapter::start(proxy);
+            return Adapter::start_with_history(
+                proxy,
+                None,
+                (provider == "devin").then(|| self.inner.devin_history.clone()),
+            );
         }
         let mut registry = self
             .inner
@@ -803,11 +808,9 @@ impl CommunityBridge {
             initial["model"] = payload["model"].clone();
             initial["session"] = json!(session);
             initial["owner"] = json!(target.config.id);
-            initial["binding"] = json!(format!(
-                "{:x}",
-                sha2::Sha256::digest(
-                    format!("{}:{:?}", target.api_key, account.local_binding).as_bytes()
-                )
+            initial["binding"] = json!(crate::subscriptions::binding::for_account(
+                &target.api_key,
+                account.local_binding
             ));
             worker.process.send(&initial)?;
             let mut receiver = Some(body_rx);
@@ -847,6 +850,17 @@ impl CommunityBridge {
                         worker
                             .process
                             .send(&json!({"type":"request","body":body}))?;
+                    }
+                    Some("devin_history_rejected")
+                        if account.provider == "devin" && !wire.is_empty() =>
+                    {
+                        let response = SubscriptionResponse::rejected_request(hyper::StatusCode::BAD_REQUEST,
+                            "Devin tool history changed, expired or belongs to a different account, conversation or model; start a new conversation");
+                        head.take()
+                            .ok_or("duplicate provider headers")?
+                            .send(Ok((response, wire)))
+                            .map_err(|_| "request cancelled")?;
+                        return Ok(());
                     }
                     Some("headers") => {
                         if wire.is_empty() {

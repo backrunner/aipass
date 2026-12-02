@@ -44,6 +44,9 @@ pub(crate) async fn handle_models_request(
             if attempts >= route.config.retry.max_attempts.max(1) {
                 break;
             }
+            let Some(_recovery) = RecoveryPermit::acquire(&state, &target) else {
+                continue;
+            };
             if target.upstream_kind.is_copilot() {
                 if let Err(error) = copilot::resolve(
                     &state,
@@ -60,9 +63,6 @@ pub(crate) async fn handle_models_request(
                     continue;
                 }
             }
-            let Some(_recovery) = RecoveryPermit::acquire(&state, target.config.id) else {
-                continue;
-            };
             let Some(_permit) = ProviderPermit::acquire(&state, &target) else {
                 capacity_skipped = true;
                 continue;
@@ -173,6 +173,14 @@ pub(crate) async fn handle_models_request(
             };
             let status = response.status();
             if !status.is_success() {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    mark_rate_limited(
+                        &state,
+                        &target,
+                        retry_after(response.headers()),
+                        &route.config.retry,
+                    );
+                }
                 let detail = diagnostics::upstream::read_error(
                     response,
                     &target,
@@ -185,15 +193,18 @@ pub(crate) async fn handle_models_request(
                     &target.config,
                     status,
                     "http_models",
-                    &detail,
+                    &detail.detail,
                 );
+                if detail.denied {
+                    return error_response(status, "upstream denied model discovery");
+                }
                 last_error = Some(format!("upstream returned {status}"));
                 if status == StatusCode::NOT_FOUND {
                     saw_not_found = true;
                 } else {
                     saw_other_failure = true;
                 }
-                if status_affects_circuit(status) {
+                if status != StatusCode::TOO_MANY_REQUESTS && status_affects_circuit(status) {
                     mark_failure(&state, target.config.id, &route.config.retry);
                 }
                 continue;
@@ -273,6 +284,9 @@ pub(crate) async fn handle_models_request(
         }
     }
 
+    if let Some(wait) = rate_limit::all_limited(&state, &route.targets) {
+        return rate_limit::limited_response(wait);
+    }
     if capacity_skipped && !saw_not_found && !saw_other_failure {
         return capacity_response();
     }

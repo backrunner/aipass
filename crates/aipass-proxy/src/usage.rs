@@ -354,6 +354,12 @@ impl UsageStore {
             connection.execute("ALTER TABLE proxy_usage ADD COLUMN cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0", []).map_err(ProxyError::Sqlite)?;
         }
         Self::init_diagnostics(&connection)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS proxy_rate_limits (
+                provider_entry_id TEXT NOT NULL, secret_id TEXT NOT NULL, retry_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (provider_entry_id, secret_id)
+            )",
+        )?;
         Ok(Self {
             path,
             connection: Mutex::new(connection),

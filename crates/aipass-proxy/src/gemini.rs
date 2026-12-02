@@ -357,10 +357,40 @@ fn response_with_history(
     history: &NativeTurn,
 ) -> Result<Value, String> {
     let value = value.get("response").cloned().unwrap_or(value);
-    if let Some(parts) = value
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)
-    {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        return Ok(json!({"error":error}));
+    }
+    let prompt_blocked = value
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .is_some_and(|reason| !reason.is_empty() && reason != "BLOCK_REASON_UNSPECIFIED");
+    let candidate = value.pointer("/candidates/0");
+    let finish = candidate.and_then(|c| c["finishReason"].as_str());
+    if finish == Some("PUP_LIMITED_DISABLED") {
+        return Ok(
+            json!({"error":{"type":"permission_error","code":"PUP_LIMITED_DISABLED","message":"Gemini restricted the account under its usage policy"}}),
+        );
+    }
+    let filtered = prompt_blocked
+        || matches!(
+            finish,
+            Some(
+                "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION"
+                    | "ESCALATION"
+            )
+        );
+    let parts = candidate
+        .filter(|_| !filtered)
+        .and_then(|c| c.pointer("/content/parts"))
+        .and_then(Value::as_array);
+    if let Some(parts) = parts {
         let mut saved = history.lock().map_err(|_| "Gemini session unavailable")?;
         saved.extend(parts.iter().cloned());
         if serde_json::to_vec(&*saved)
@@ -371,22 +401,10 @@ fn response_with_history(
             return Err("Gemini native turn exceeds signature history limit".into());
         }
     }
-    if let Some(error) = value.get("error") {
-        return Ok(json!({"error":error}));
-    }
-    if value.pointer("/promptFeedback/blockReason").is_some() {
-        return Err("Gemini blocked the prompt".into());
-    }
-    let candidate = value.pointer("/candidates/0");
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut calls = Vec::new();
-    for part in candidate
-        .and_then(|c| c.pointer("/content/parts"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for part in parts.into_iter().flatten() {
         if let Some(value) = part["text"].as_str() {
             if part["thought"] == true {
                 reasoning.push_str(value);
@@ -408,17 +426,14 @@ fn response_with_history(
             return Err("Gemini generated non-text content on a text route".into());
         }
     }
-    let finish = candidate.and_then(|c| c["finishReason"].as_str());
     let finish = match finish {
+        _ if filtered => json!("content_filter"),
         Some("STOP") => json!(if calls.is_empty() && *next_tool == 0 {
             "stop"
         } else {
             "tool_calls"
         }),
         Some("MAX_TOKENS") => json!("length"),
-        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT") => {
-            json!("content_filter")
-        }
         None => Value::Null,
         Some(_) => return Err("Gemini generation did not complete successfully".into()),
     };
@@ -437,9 +452,16 @@ fn response_with_history(
     let mut out = json!({"id":value.get("responseId").cloned().unwrap_or(json!("gemini-response")),"object":if streaming {"chat.completion.chunk"}else{"chat.completion"},"model":value["modelVersion"],"choices":[choice]});
     if let Some(usage) = value.get("usageMetadata") {
         let input = usage["promptTokenCount"].as_u64().unwrap_or(0);
-        let output = usage["candidatesTokenCount"].as_u64().unwrap_or(0)
-            + usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
-        out["usage"] = json!({"prompt_tokens":input,"completion_tokens":output,"total_tokens":input+output,"prompt_tokens_details":{"cached_tokens":usage["cachedContentTokenCount"].as_u64().unwrap_or(0)},"completion_tokens_details":{"reasoning_tokens":usage["thoughtsTokenCount"].as_u64().unwrap_or(0)}});
+        let reasoning = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
+        let output = usage["candidatesTokenCount"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_add(reasoning)
+            .ok_or("invalid Gemini token count")?;
+        let total = input
+            .checked_add(output)
+            .ok_or("invalid Gemini token count")?;
+        out["usage"] = json!({"prompt_tokens":input,"completion_tokens":output,"total_tokens":total,"prompt_tokens_details":{"cached_tokens":usage["cachedContentTokenCount"].as_u64().unwrap_or(0)},"completion_tokens_details":{"reasoning_tokens":reasoning}});
     }
     if !streaming && finish.is_null() {
         return Err("Gemini response is missing finishReason".into());
@@ -492,11 +514,15 @@ pub(crate) fn stream(
                                 ))
                             }
                         };
-                        if value
+                        let finish = value
                             .pointer("/choices/0/finish_reason")
-                            .is_some_and(|v| !v.is_null())
-                        {
+                            .and_then(Value::as_str);
+                        if finish.is_some() || !value["error"].is_null() {
                             terminal = true;
+                            if finish == Some("content_filter") || !value["error"].is_null() {
+                                source = Box::pin(stream::empty());
+                                buffer.clear();
+                            }
                         }
                         return Some((
                             Ok(Bytes::from(format!("data: {value}\n\n"))),
@@ -586,6 +612,58 @@ pub(crate) fn models(payload: Bytes) -> Result<Bytes, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filtered_turns_preserve_the_reason_and_never_register_a_tool() {
+        let owner = Uuid::new_v4();
+        let mut ledger = SignatureLedger::default();
+        let restricted = response(
+            json!({"candidates":[{"finishReason":"PUP_LIMITED_DISABLED"}]}),
+            owner,
+            &mut ledger,
+            false,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(restricted["error"]["type"], "permission_error");
+        for native in [
+            json!({"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"functionCall":{"name":"ignored"}}]}}]}),
+            json!({"response":{"candidates":[{"finishReason":"SPII","content":{"parts":[{"functionCall":{"name":"ignored"}}]}}]}}),
+        ] {
+            for streaming in [true, false] {
+                let mut next = 0;
+                let chat =
+                    response(native.clone(), owner, &mut ledger, streaming, &mut next).unwrap();
+                assert_eq!(chat["choices"][0]["finish_reason"], "content_filter");
+                assert!(!chat.to_string().contains("ignored"));
+                assert_eq!(next, 0);
+                assert!(ledger.calls.is_empty());
+            }
+        }
+        let mut allowed = json!({"error":null,"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"},"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"ok"}]}}]});
+        assert_eq!(
+            response(allowed.clone(), owner, &mut ledger, false, &mut 0).unwrap()["choices"][0]
+                ["message"]["content"],
+            "ok"
+        );
+        allowed["usageMetadata"] = json!({"candidatesTokenCount":u64::MAX,"thoughtsTokenCount":1});
+        assert!(response(allowed, owner, &mut ledger, false, &mut 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn prompt_block_terminates_the_native_stream_at_that_frame() {
+        let frames = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+        let mut source = stream(
+            Box::pin(stream::once(async {
+                Ok(Bytes::from_static(frames.as_bytes()))
+            })),
+            Uuid::new_v4(),
+            Default::default(),
+        );
+        let event = source.next().await.unwrap().unwrap();
+        let value: Value = serde_json::from_slice(&sse_event_data(&event).unwrap()).unwrap();
+        assert_eq!(value["choices"][0]["finish_reason"], "content_filter");
+        assert!(source.next().await.is_none());
+    }
     #[test]
     fn code_assist_envelope_retains_tool_signatures_and_usage() {
         let mut ledger = SignatureLedger::default();

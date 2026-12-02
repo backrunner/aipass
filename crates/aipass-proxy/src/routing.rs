@@ -126,7 +126,11 @@ pub(super) struct RecoveryPermit {
 }
 
 impl RecoveryPermit {
-    pub(super) fn acquire(state: &RuntimeState, target_id: Uuid) -> Option<Self> {
+    pub(super) fn acquire(state: &RuntimeState, target: &ResolvedTarget) -> Option<Self> {
+        if !state.rate_limits.lock().ok()?.remaining(target).is_zero() {
+            return None;
+        }
+        let target_id = target.config.id;
         let mut health = state.health.lock().ok()?;
         let mut probe_id = None;
         if let Some(target) = health.get_mut(&target_id) {

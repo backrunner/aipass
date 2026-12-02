@@ -343,10 +343,12 @@ async fn images_permissions_and_auth_failures_do_not_become_capability_bans() {
         r#"{"error":{"message":"image generation is not supported by this group permission"}}"#,
     ))
     .await;
+    let spare = Provider::new(Reply::json(StatusCode::OK, IMAGE)).await;
     let route = fallback_route(
         "image-local-token",
-        &[provider.addr],
+        &[provider.addr, spare.addr],
         RetryPolicy {
+            max_attempts: 2,
             failure_threshold: 10,
             ..RetryPolicy::default()
         },
@@ -359,10 +361,11 @@ async fn images_permissions_and_auth_failures_do_not_become_capability_bans() {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::BAD_GATEWAY
+            StatusCode::FORBIDDEN
         );
     }
     assert_eq!(provider.count(), 2);
+    assert_eq!(spare.count(), 0);
     assert!(!proxy
         .logs()
         .unwrap()

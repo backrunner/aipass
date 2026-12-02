@@ -41,12 +41,20 @@ pub(super) async fn deliver_upstream_response(
     if let Ok(mut health) = state.health.lock() {
         health.entry(target.config.id).or_default().last_status = Some(status.as_u16());
     }
-    if is_retryable_status(status) {
-        // Explicit rejection before generation; the request never ran.
+    if is_upstream_error_status(status) {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            mark_rate_limited(
+                state,
+                target,
+                retry_after(&response.headers),
+                &route.config.retry,
+            );
+        }
         let detail = diagnostics::upstream::read_error_stream(
             response.body,
             target,
             &local_token_redactions(ctx.incoming_headers),
+            status,
         )
         .await;
         state.usage.log_upstream_error(
@@ -55,16 +63,12 @@ pub(super) async fn deliver_upstream_response(
             &target.config,
             status,
             "http",
-            &detail,
+            &detail.detail,
         );
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            mark_rate_limited(
-                state,
-                target.config.id,
-                &response.headers,
-                &route.config.retry,
-            );
-        } else if status_affects_circuit(status) {
+        if detail.denied {
+            return ctx.denied(status);
+        }
+        if status != StatusCode::TOO_MANY_REQUESTS && status_affects_circuit(status) {
             mark_failure(state, target.config.id, &route.config.retry);
         } else {
             clear_rejected_session(state, route.config.id, ctx.session_key, target.config.id);
@@ -79,8 +83,12 @@ pub(super) async fn deliver_upstream_response(
             AttemptOutcome::failure(Some(status), None),
         );
         return AttemptDisposition::Retry {
-            error: format!("upstream returned {status}: {detail}"),
-            generation_submitted: false,
+            error: format!("upstream returned {status}: {}", detail.detail),
+            // A gateway or engine can fail after the provider accepted a POST.
+            // Only explicit unavailability/unsupported responses establish rejection.
+            generation_submitted: ctx.method == http::Method::POST
+                && (status == StatusCode::REQUEST_TIMEOUT
+                    || status.is_server_error() && !matches!(status.as_u16(), 501 | 503 | 529)),
         };
     }
     let mut response_headers = response.headers;
@@ -132,9 +140,17 @@ pub(super) async fn deliver_upstream_response(
         let route_id = route.config.id;
         let target_id = target.config.id;
         let mut errors = diagnostics::upstream::ErrorEvents::default();
+        let limit = rate_limit::LimitObservation::new(
+            target,
+            retry_after(&response_headers),
+            &route.config.retry,
+        );
         upstream_stream = Box::pin(upstream_stream.map(move |chunk| {
             if let Ok(bytes) = &chunk {
                 if let Some(error) = errors.observe(bytes) {
+                    if rejection::rate_limited(&error) {
+                        limit.mark(&diagnostic_state);
+                    }
                     diagnostics::upstream::log_wire_error(
                         &diagnostic_state,
                         request_id,
@@ -171,6 +187,7 @@ pub(super) async fn deliver_upstream_response(
                     "upstream stream ended before the first event",
                 )
             }
+            Err(err) if err.denied => return ctx.denied(status),
             Err(err) => return ctx.fail(Some(status), None, !err.confirmed_failure, err.message),
         }
     } else {
@@ -225,6 +242,9 @@ pub(super) async fn deliver_upstream_response(
             && (stream_reports_error(&buffered)
                 || !stream_reports_completion(target_protocol, &buffered))
         {
+            if rejection::stream_denied(&buffered) {
+                return ctx.denied(status);
+            }
             return ctx.fail(
                 Some(status),
                 first_token_ms,
@@ -233,6 +253,28 @@ pub(super) async fn deliver_upstream_response(
                     || stream_reports_completion(target_protocol, &buffered),
                 "upstream stream ended before protocol completion",
             );
+        }
+        if target.upstream_kind == UpstreamKind::GeminiNative
+            && !streaming_response
+            && !buffered.is_empty()
+            && !is_upstream_error_payload(&buffered)
+        {
+            let normalized = serde_json::from_slice(&buffered)
+                .map_err(|_| "invalid Gemini response".to_string())
+                .and_then(|value| {
+                    state
+                        .gemini_signatures
+                        .lock()
+                        .map_err(|_| "Gemini session unavailable".to_string())
+                        .and_then(|mut ledger| {
+                            gemini::response(value, target.config.id, &mut ledger, false, &mut 0)
+                        })
+                })
+                .and_then(|value| serde_json::to_vec(&value).map_err(|e| e.to_string()));
+            buffered = match normalized {
+                Ok(value) => Bytes::from(value),
+                Err(error) => return ctx.fail(Some(status), first_token_ms, true, error),
+            };
         }
         if status.is_success() && is_upstream_error_payload(&buffered) {
             let detail = diagnostics::upstream::error_detail(
@@ -248,6 +290,17 @@ pub(super) async fn deliver_upstream_response(
                 "http",
                 &detail,
             );
+            if rejection::denied(status, &buffered) {
+                return ctx.denied(status);
+            }
+            if serde_json::from_slice(&buffered).is_ok_and(|v| rejection::rate_limited(&v)) {
+                mark_rate_limited(
+                    state,
+                    target,
+                    retry_after(&response_headers),
+                    &route.config.retry,
+                );
+            }
             return ctx.fail(
                 Some(status),
                 first_token_ms,
@@ -266,27 +319,10 @@ pub(super) async fn deliver_upstream_response(
         if codex_response && !ctx.streaming_request {
             buffered = match codex::collect_response(&buffered) {
                 Ok(payload) => payload,
+                Err(_) if rejection::stream_denied(&buffered) => return ctx.denied(status),
                 Err((confirmed, message)) => {
                     return ctx.fail(Some(status), first_token_ms, !confirmed, message)
                 }
-            };
-        }
-        if target.upstream_kind == UpstreamKind::GeminiNative && !streaming_response {
-            let normalized = serde_json::from_slice(&buffered)
-                .map_err(|_| "invalid Gemini response".to_string())
-                .and_then(|value| {
-                    state
-                        .gemini_signatures
-                        .lock()
-                        .map_err(|_| "Gemini session unavailable".to_string())
-                        .and_then(|mut ledger| {
-                            gemini::response(value, target.config.id, &mut ledger, false, &mut 0)
-                        })
-                })
-                .and_then(|value| serde_json::to_vec(&value).map_err(|e| e.to_string()));
-            buffered = match normalized {
-                Ok(value) => Bytes::from(value),
-                Err(error) => return ctx.fail(Some(status), first_token_ms, true, error),
             };
         }
         if !streaming_response && inbound_protocol == ProxyProtocol::OpenAiResponses {
