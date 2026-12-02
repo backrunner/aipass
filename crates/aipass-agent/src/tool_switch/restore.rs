@@ -233,22 +233,7 @@ pub(crate) fn rollback(
             changes,
             metadata: serde_json::to_value(&refs).map_err(safe_error)?,
         };
-        let backup = restore.save(&root(state), &key).map_err(safe_error)?;
-        if let Err(e) = restore
-            .apply()
-            .map_err(safe_error)
-            .and_then(|_| set_references(vault, &refs, true))
-        {
-            restore.restore().map_err(safe_error)?;
-            set_references(vault, &refs, false)?;
-            return Err(e);
-        }
-        restore.committed = true;
-        if let Err(e) = restore.save(&root(state), &key) {
-            restore.restore().map_err(safe_error)?;
-            set_references(vault, &refs, false)?;
-            return Err(safe_error(e));
-        }
+        let backup = commit_transaction(state, vault, &mut restore, &key, &refs)?;
         let _ = refresh_cache(state, vault, &refs);
         Ok(ToolConfigApplyResponse {
             tool: binding.request.tool,
