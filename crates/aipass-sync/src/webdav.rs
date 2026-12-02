@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 use zeroize::Zeroizing;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -90,17 +92,9 @@ impl HttpWebDavClient {
         if base_url.contains(['?', '#']) {
             anyhow::bail!("webdav URL must not contain a query or fragment")
         }
-        let is_https = base_url.starts_with("https://");
-        let is_local_http = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
-            .iter()
-            .any(|prefix| {
-                base_url == *prefix
-                    || base_url.starts_with(&format!("{prefix}:"))
-                    || base_url.starts_with(&format!("{prefix}/"))
-            });
-        if !is_https && !is_local_http {
-            anyhow::bail!("webdav URL must use HTTPS")
-        }
+        let url = reqwest::Url::parse(base_url)?;
+        let base_path = percent_decode(url.path())
+            .ok_or_else(|| anyhow::anyhow!("invalid encoded WebDAV path"))?;
         // A shared pool survives scheduler ticks; authentication is attached
         // only to each individual request, never to the pooled client.
         static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
@@ -117,7 +111,7 @@ impl HttpWebDavClient {
             client
         };
         Ok(Self {
-            base_path: url_path(base_url),
+            base_path,
             base_url: format!("{base_url}/"),
             username,
             password: password.map(Zeroizing::new),
@@ -337,57 +331,79 @@ fn percent_encode_segment(segment: &str) -> String {
 }
 
 pub(crate) fn parse_propfind_response(xml: &str, prefix: &str) -> Result<Vec<WebDavEntry>> {
-    let mut reader = quick_xml::reader::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut entries = Vec::new();
-    let mut current_href: Option<String> = None;
-    let mut current_etag: Option<String> = None;
-    let mut current_len: u64 = 0;
-    let mut current_tag = String::new();
-
-    loop {
-        match reader.read_event()? {
-            quick_xml::events::Event::Start(start) => {
-                current_tag =
-                    String::from_utf8_lossy(start.local_name().as_ref()).to_ascii_lowercase();
-                if current_tag == "response" {
-                    current_href = None;
-                    current_etag = None;
-                    current_len = 0;
-                }
-            }
-            quick_xml::events::Event::Text(text) => {
-                let value = text.decode()?.trim().to_string();
-                match current_tag.as_str() {
-                    "href" => current_href = Some(value),
-                    "getetag" => current_etag = Some(value),
-                    "getcontentlength" => {
-                        current_len = value.parse::<u64>().unwrap_or_default();
-                    }
-                    _ => {}
-                }
-            }
-            quick_xml::events::Event::End(end) => {
-                let tag = String::from_utf8_lossy(end.local_name().as_ref()).to_ascii_lowercase();
-                if tag == "response" {
-                    if let Some(path) = current_href
-                        .as_deref()
-                        .and_then(|href| propfind_href_to_relative_path(href, prefix))
-                    {
-                        entries.push(WebDavEntry {
-                            path,
-                            etag: current_etag.clone(),
-                            len: current_len,
-                        });
-                    }
-                }
-                current_tag.clear();
-            }
-            quick_xml::events::Event::Eof => break,
-            _ => {}
-        }
+    #[derive(Deserialize)]
+    enum Listing {
+        #[serde(rename = "multistatus")]
+        MultiStatus {
+            #[serde(rename = "response", default)]
+            responses: Vec<DavResponse>,
+        },
+    }
+    #[derive(Deserialize)]
+    struct DavResponse {
+        href: String,
+        status: Option<String>,
+        #[serde(rename = "propstat", default)]
+        properties: Vec<PropertyStatus>,
+    }
+    #[derive(Deserialize)]
+    struct PropertyStatus {
+        status: Option<String>,
+        prop: Properties,
+    }
+    #[derive(Deserialize)]
+    struct Properties {
+        getetag: Option<String>,
+        getcontentlength: Option<String>,
+    }
+    fn status(line: &str) -> Result<StatusCode> {
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| StatusCode::from_bytes(code.as_bytes()).ok())
+            .ok_or_else(|| anyhow::anyhow!("invalid WebDAV response status"))
     }
 
+    let Listing::MultiStatus { responses } = quick_xml::de::from_str(xml)?;
+    let mut entries = Vec::new();
+    for response in responses {
+        if let Some(code) = response.status.as_deref().map(status).transpose()? {
+            if code == StatusCode::NOT_FOUND {
+                continue;
+            }
+            if !code.is_success() {
+                return Err(status_error("PROPFIND", prefix, code));
+            }
+        }
+        let Some(path) = propfind_href_to_relative_path(response.href.trim(), prefix) else {
+            continue;
+        };
+        let mut entry = WebDavEntry {
+            path,
+            etag: None,
+            len: 0,
+        };
+        for group in response.properties {
+            if let Some(code) = group.status.as_deref().map(status).transpose()? {
+                if code == StatusCode::NOT_FOUND {
+                    continue;
+                }
+                if !code.is_success() {
+                    return Err(status_error("PROPFIND", prefix, code));
+                }
+            }
+            if let Some(etag) = group.prop.getetag.filter(|s| !s.trim().is_empty()) {
+                entry.etag = Some(etag.trim().to_owned());
+            }
+            if let Some(len) = group
+                .prop
+                .getcontentlength
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                entry.len = len;
+            }
+        }
+        entries.push(entry);
+    }
     Ok(entries)
 }
 
@@ -407,14 +423,6 @@ fn propfind_href_to_relative_path(href: &str, prefix: &str) -> Option<String> {
     }
     let relative = trimmed.strip_prefix(&format!("{prefix}/"))?;
     (!relative.is_empty()).then(|| relative.trim_matches('/').to_string())
-}
-
-fn url_path(url: &str) -> String {
-    url.split_once("://")
-        .and_then(|(_, rest)| rest.find('/').map(|index| rest[index..].to_string()))
-        .unwrap_or_default()
-        .trim_matches('/')
-        .to_string()
 }
 
 fn join_remote_path(base: &str, path: &str) -> String {

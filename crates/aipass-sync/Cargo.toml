@@ -8,7 +8,7 @@ authors.workspace = true
 [dependencies]
 aipass-storage = { path = "../aipass-storage" }
 anyhow.workspace = true
-quick-xml.workspace = true
+quick-xml = { workspace = true, features = ["serialize"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
