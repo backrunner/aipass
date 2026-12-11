@@ -747,3 +747,112 @@ jobs:
               prerelease: process.env.CHANNEL !== 'official',
               make_latest: process.env.CHANNEL === 'official' ? 'true' : 'false',
             });
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs:
+      - resolve-release
+      - publish-release
+    if: needs.resolve-release.outputs.channel == 'official'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: aipass-*
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate Formula/aipass-cli.rb and Casks/aipass.rb
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          DMG_SHA="$(sha256sum "release-artifacts/AIPass-macOS-${VERSION}.dmg" | awk '{print $1}')"
+          CLI_MACOS_SHA="$(sha256sum "release-artifacts/aipass-cli-macos.tar.gz" | awk '{print $1}')"
+          CLI_LINUX_SHA="$(sha256sum "release-artifacts/aipass-cli-linux.tar.gz" | awk '{print $1}')"
+          mkdir -p tap-out/Formula tap-out/Casks
+          cat <<EOF > tap-out/Formula/aipass-cli.rb
+          # frozen_string_literal: true
+
+          class AipassCli < Formula
+            desc "Local-first encrypted AI provider credential manager CLI"
+            homepage "https://github.com/backrunner/aipass"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/backrunner/aipass/releases/download/${TAG}/aipass-cli-macos.tar.gz"
+                sha256 "${CLI_MACOS_SHA}"
+              end
+            end
+
+            on_linux do
+              on_intel do
+                url "https://github.com/backrunner/aipass/releases/download/${TAG}/aipass-cli-linux.tar.gz"
+                sha256 "${CLI_LINUX_SHA}"
+              end
+            end
+
+            def install
+              bin.install "aipass", "aipass-agent", "aipass-native-host"
+            end
+
+            test do
+              assert_match "aipass #{version}", shell_output("#{bin}/aipass --version")
+            end
+          end
+          EOF
+          cat <<EOF > tap-out/Casks/aipass.rb
+          cask "aipass" do
+            version "${VERSION}"
+            sha256 "${DMG_SHA}"
+
+            url "https://github.com/backrunner/aipass/releases/download/v#{version}/AIPass-macOS-#{version}.dmg"
+            name "AIPass"
+            desc "Local-first encrypted credential manager for AI providers"
+            homepage "https://github.com/backrunner/aipass"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            auto_updates true
+            depends_on macos: :ventura
+
+            app "AIPass.app"
+          end
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-tap-files
+          path: tap-out/
+      - name: Push Formula/aipass-cli.rb and Casks/aipass.rb to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update AIPass formula and cask."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula tap-repo/Casks
+          cp tap-out/Formula/aipass-cli.rb tap-repo/Formula/aipass-cli.rb
+          cp tap-out/Casks/aipass.rb tap-repo/Casks/aipass.rb
+          cd tap-repo
+          if git diff --quiet -- Formula/aipass-cli.rb Casks/aipass.rb && [ -z "$(git ls-files --others --exclude-standard Formula/aipass-cli.rb Casks/aipass.rb)" ]; then
+            echo "Homebrew tap entries in ${TAP_REPO} are already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Formula/aipass-cli.rb Casks/aipass.rb
+          git commit -m "chore(aipass): update formula and cask to v${VERSION}"
+          git push origin HEAD
