@@ -39,14 +39,14 @@ The listener is claimed before mutable vault initialization so competing launche
 
 ## macOS Autostart
 
-There are two per-vault LaunchAgents under `~/Library/LaunchAgents`:
+Two per-vault LaunchAgents live under `~/Library/LaunchAgents`.
 
-- `dev.aipass.agent.<namespace>` supervises `aipass-agent`.
-- `dev.aipass.desktop.tray.<namespace>` supervises the desktop tray companion.
+- `com.aipass.agent.<namespace>` supervises `aipass-agent`.
+- `com.aipass.tray.<namespace>` supervises the desktop tray companion.
 
-Supervisor scripts live under `~/.aipass/autostart`; stdout/stderr live under `~/Library/Logs/AIPass`. Normal desktop startup uses idempotent ensure operations: unchanged scripts/plists with an active launchd service must not be unloaded and bootstrapped again. Explicit repair and failed agent recovery retain force-reload semantics.
+Supervisor scripts live under `~/.aipass/autostart` and logs under `~/Library/Logs/AIPass`. When diagnosing a relaunch, compare the desktop parent PID with both current and legacy jobs. The pre-rename labels are `dev.aipass.agent.<namespace>` and `dev.aipass.desktop.tray.<namespace>`. Only retire a legacy job after checking the generated plist, label, executable and vault. A live Agent may own active proxy streams. Defer its migration until stop, repair or update.
 
-Bundle updates normally replace binaries at stable paths inside `AIPass.app`. If generated supervisor content, plist content, executable permission, service registration, binary path, vault path, or singleton socket changes, ensure must reinstall the affected LaunchAgent.
+Explicit tray quit and native AppKit termination suspend owned tray supervision. Closing the main window still hides it. Drain registration before quit, and let Agent readiness continue independently until process exit. An update must drain both. On a later launch, reload a stopped service from its existing files. Rewrite only the changed script or plist. Force repair can reload an unchanged service.
 
 During an update, suspend tray supervision without terminating the desktop that owns the installer. `suspend_tray_autostart` clears the kill-child flag and unloads a tray LaunchAgent with `AbandonProcessGroup`; stop/uninstall operations also send Quit and must never be used here. Failed installs restore supervision while keeping the window and tray alive. A stuck old installer can retain its cached package and repeat the exit on every launch.
 

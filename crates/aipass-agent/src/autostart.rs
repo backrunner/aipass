@@ -13,8 +13,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
-#[cfg(target_os = "macos")]
-use std::process::Stdio;
 
 #[derive(Clone, Debug)]
 pub struct AgentAutostartStatus {
@@ -135,6 +133,13 @@ pub fn suspend_tray_autostart(vault_dir: &Path) -> Result<TrayAutostartStatus> {
     imp::suspend_tray(vault_dir)
 }
 
+/// Stop supervision on explicit desktop quit, including a pre-rename
+/// supervisor. A development build must leave another installation alone.
+#[cfg(target_os = "macos")]
+pub fn suspend_owned_tray(desktop: &Path, vault: &Path) -> Result<()> {
+    imp::suspend_owned_tray(desktop, vault)
+}
+
 pub fn query_tray_autostart(vault_dir: &Path) -> Result<TrayAutostartStatus> {
     imp::query_tray(vault_dir)
 }
@@ -169,9 +174,11 @@ pub fn uninstall_windows_tray_entries(desktop: &Path) -> Result<()> {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
+    mod launchd;
     use crate::paths::agent_service_name;
     use aipass_agent_protocol::{read_frame, write_frame};
     use interprocess::local_socket::{prelude::*, GenericFilePath, Stream};
+    use launchd::*;
 
     pub(super) fn install(agent_binary: &Path, vault_dir: &Path) -> Result<AgentAutostartStatus> {
         install_agent(agent_binary, vault_dir, true)
@@ -199,51 +206,14 @@ mod imp {
             &paths.out_log,
             &paths.err_log,
         );
-        let plist = macos_plist(
-            &service_name,
-            &paths.supervisor_path,
-            &paths.supervisor_log,
-            &paths.supervisor_err_log,
-            false,
-        );
-        if !force_reload
-            && autostart_files_match(&paths, &supervisor, &plist)
-            && launch_agent_running(&service_name)
-        {
-            return Ok(AgentAutostartStatus {
-                service_name,
-                registered: true,
-                running: true,
-                install_path: Some(paths.plist_path),
-                supervisor_path: Some(paths.supervisor_path),
-                agent_binary: Some(agent_binary),
-            });
-        }
-
-        fs::create_dir_all(
-            paths
-                .supervisor_path
-                .parent()
-                .context("invalid supervisor path")?,
-        )?;
-        fs::create_dir_all(paths.log_dir.as_path())?;
-        write_supervisor(&paths.supervisor_path, &supervisor)?;
-
-        fs::create_dir_all(
-            paths
-                .plist_path
-                .parent()
-                .context("invalid LaunchAgent path")?,
-        )?;
-        atomic_write_bytes(&paths.plist_path, plist.as_bytes())?;
-
-        let _ = unload_launch_agent(&service_name, &paths.plist_path);
-        load_launch_agent(&service_name, &paths.plist_path)?;
+        let plist = macos_plist(&service_name, &paths, false);
+        ensure_service(&service_name, &paths, &supervisor, &plist, force_reload)?;
+        retire_legacy(&service_name, &agent_binary, &vault_dir, force_reload)?;
 
         Ok(AgentAutostartStatus {
             service_name: service_name.clone(),
             registered: paths.plist_path.exists(),
-            running: launch_agent_running(&service_name),
+            running: launch_agent_running(&service_name)?,
             install_path: Some(paths.plist_path),
             supervisor_path: Some(paths.supervisor_path),
             agent_binary: Some(agent_binary),
@@ -253,7 +223,8 @@ mod imp {
     pub(super) fn uninstall(vault_dir: &Path) -> Result<AgentAutostartStatus> {
         let service_name = agent_service_name(vault_dir)?;
         let paths = macos_paths(&service_name)?;
-        let _ = unload_launch_agent(&service_name, &paths.plist_path);
+        retire_matching_legacy(&service_name, &paths, vault_dir)?;
+        unload_launch_agent(&service_name)?;
         shutdown_agent(vault_dir);
         let _ = fs::remove_file(&paths.plist_path);
         let _ = fs::remove_file(&paths.supervisor_path);
@@ -276,7 +247,8 @@ mod imp {
     pub(super) fn suspend(vault_dir: &Path) -> Result<AgentAutostartStatus> {
         let service_name = agent_service_name(vault_dir)?;
         let paths = macos_paths(&service_name)?;
-        let _ = unload_launch_agent(&service_name, &paths.plist_path);
+        retire_matching_legacy(&service_name, &paths, vault_dir)?;
+        unload_launch_agent(&service_name)?;
         Ok(AgentAutostartStatus {
             service_name,
             registered: paths.plist_path.exists(),
@@ -293,7 +265,7 @@ mod imp {
         Ok(AgentAutostartStatus {
             service_name: service_name.clone(),
             registered: paths.plist_path.exists(),
-            running: launch_agent_running(&service_name),
+            running: launch_agent_running(&service_name)?,
             install_path: Some(paths.plist_path),
             supervisor_path: Some(paths.supervisor_path),
             agent_binary: None,
@@ -345,52 +317,15 @@ mod imp {
             &paths.stop_child_path,
             singleton_socket,
         )?;
-        let plist = macos_plist(
-            &service_name,
-            &paths.supervisor_path,
-            &paths.supervisor_log,
-            &paths.supervisor_err_log,
-            true,
-        );
-        if !force_reload
-            && autostart_files_match(&paths, &supervisor, &plist)
-            && launch_agent_running(&service_name)
-        {
-            return Ok(TrayAutostartStatus {
-                service_name,
-                registered: true,
-                running: true,
-                install_path: Some(paths.plist_path),
-                supervisor_path: Some(paths.supervisor_path),
-                desktop_binary: Some(desktop_binary),
-            });
-        }
-
-        fs::create_dir_all(
-            paths
-                .supervisor_path
-                .parent()
-                .context("invalid tray supervisor path")?,
-        )?;
-        fs::create_dir_all(paths.log_dir.as_path())?;
-        write_supervisor(&paths.supervisor_path, &supervisor)?;
-
-        fs::create_dir_all(
-            paths
-                .plist_path
-                .parent()
-                .context("invalid tray LaunchAgent path")?,
-        )?;
-        atomic_write_bytes(&paths.plist_path, plist.as_bytes())?;
-
-        let _ = fs::remove_file(&paths.stop_child_path);
-        let _ = unload_launch_agent(&service_name, &paths.plist_path);
-        load_launch_agent(&service_name, &paths.plist_path)?;
+        let plist = macos_plist(&service_name, &paths, true);
+        clear_stop_flag(&paths)?;
+        ensure_service(&service_name, &paths, &supervisor, &plist, force_reload)?;
+        retire_legacy(&service_name, &desktop_binary, &vault_dir, true)?;
 
         Ok(TrayAutostartStatus {
             service_name: service_name.clone(),
             registered: paths.plist_path.exists(),
-            running: launch_agent_running(&service_name),
+            running: launch_agent_running(&service_name)?,
             install_path: Some(paths.plist_path),
             supervisor_path: Some(paths.supervisor_path),
             desktop_binary: Some(desktop_binary),
@@ -409,7 +344,8 @@ mod imp {
         let service_name = tray_service_name(vault_dir)?;
         let paths = macos_paths(&service_name)?;
         let _ = write_stop_child_flag(&paths.stop_child_path);
-        let _ = unload_launch_agent(&service_name, &paths.plist_path);
+        retire_matching_legacy(&service_name, &paths, vault_dir)?;
+        unload_launch_agent(&service_name)?;
         request_tray_exit(singleton_socket);
         let _ = fs::remove_file(&paths.plist_path);
         let _ = fs::remove_file(&paths.supervisor_path);
@@ -435,7 +371,8 @@ mod imp {
         let service_name = tray_service_name(vault_dir)?;
         let paths = macos_paths(&service_name)?;
         let _ = write_stop_child_flag(&paths.stop_child_path);
-        let _ = unload_launch_agent(&service_name, &paths.plist_path);
+        retire_matching_legacy(&service_name, &paths, vault_dir)?;
+        unload_launch_agent(&service_name)?;
         request_tray_exit(singleton_socket);
         Ok(TrayAutostartStatus {
             service_name,
@@ -453,7 +390,7 @@ mod imp {
         Ok(TrayAutostartStatus {
             service_name: service_name.clone(),
             registered: paths.plist_path.exists(),
-            running: launch_agent_running(&service_name),
+            running: launch_agent_running(&service_name)?,
             install_path: Some(paths.plist_path),
             supervisor_path: Some(paths.supervisor_path),
             desktop_binary: None,
@@ -463,6 +400,7 @@ mod imp {
     pub(super) fn suspend_tray(vault_dir: &Path) -> Result<TrayAutostartStatus> {
         let service_name = tray_service_name(vault_dir)?;
         let paths = macos_paths(&service_name)?;
+        retire_matching_legacy(&service_name, &paths, vault_dir)?;
         suspend_tray_service(&service_name, &paths)?;
         Ok(TrayAutostartStatus {
             service_name,
@@ -474,21 +412,22 @@ mod imp {
         })
     }
 
-    fn suspend_tray_service(service_name: &str, paths: &MacosAutostartPaths) -> Result<()> {
-        match fs::remove_file(&paths.stop_child_path) {
-            Ok(()) => (),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err.into()),
+    pub(super) fn suspend_owned_tray(desktop: &Path, vault: &Path) -> Result<()> {
+        let service = tray_service_name(vault)?;
+        let paths = macos_paths(&service)?;
+        retire_legacy(&service, desktop, vault, true)?;
+        if owns_supervisor(&paths, "DESKTOP", desktop, vault)? {
+            suspend_tray_service(&service, &paths)?;
         }
+        Ok(())
+    }
+
+    fn suspend_tray_service(service_name: &str, paths: &MacosAutostartPaths) -> Result<()> {
+        clear_stop_flag(paths)?;
         // The tray LaunchAgent abandons its process group on unload. Its
         // TERM handler also leaves the child alive without the stop flag.
         // The caller is that child when the app was started at login.
-        unload_launch_agent(service_name, &paths.plist_path)?;
-        anyhow::ensure!(
-            !launch_agent_running(service_name),
-            "AIPass tray supervisor did not stop before update"
-        );
-        Ok(())
+        unload_launch_agent(service_name)
     }
 
     struct MacosAutostartPaths {
@@ -502,11 +441,6 @@ mod imp {
         stop_child_path: PathBuf,
     }
 
-    fn autostart_files_match(paths: &MacosAutostartPaths, supervisor: &str, plist: &str) -> bool {
-        file_matches(&paths.supervisor_path, supervisor.as_bytes(), true)
-            && file_matches(&paths.plist_path, plist.as_bytes(), false)
-    }
-
     fn file_matches(path: &Path, expected: &[u8], executable: bool) -> bool {
         let contents_match = fs::read(path).is_ok_and(|contents| contents == expected);
         if !contents_match || !executable {
@@ -518,9 +452,12 @@ mod imp {
     }
 
     fn macos_paths(service_name: &str) -> Result<MacosAutostartPaths> {
-        let home = home_dir()?;
+        Ok(macos_paths_in(&home_dir()?, service_name))
+    }
+
+    fn macos_paths_in(home: &Path, service_name: &str) -> MacosAutostartPaths {
         let log_dir = home.join("Library").join("Logs").join("AIPass");
-        Ok(MacosAutostartPaths {
+        MacosAutostartPaths {
             plist_path: home
                 .join("Library")
                 .join("LaunchAgents")
@@ -538,16 +475,20 @@ mod imp {
                 .join("autostart")
                 .join(format!("{service_name}.stop-child")),
             log_dir,
-        })
+        }
     }
 
     fn macos_plist(
         service_name: &str,
-        supervisor_path: &Path,
-        supervisor_log: &Path,
-        supervisor_err_log: &Path,
+        paths: &MacosAutostartPaths,
         abandon_process_group: bool,
     ) -> String {
+        // The original dev.aipass.* jobs predate the Aqua metadata.
+        let metadata = if service_name.starts_with("dev.aipass.") {
+            ""
+        } else {
+            "  <key>LimitLoadToSessionType</key>\n  <string>Aqua</string>\n  <key>ProcessType</key>\n  <string>Background</string>\n"
+        };
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -555,11 +496,7 @@ mod imp {
 <dict>
   <key>Label</key>
   <string>{}</string>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>ProgramArguments</key>
+{metadata}  <key>ProgramArguments</key>
   <array>
     <string>{}</string>
   </array>
@@ -577,10 +514,10 @@ mod imp {
 </plist>
 "#,
             xml_escape(service_name),
-            xml_escape(&supervisor_path.display().to_string()),
+            xml_escape(&paths.supervisor_path.display().to_string()),
             abandon_process_group,
-            xml_escape(&supervisor_log.display().to_string()),
-            xml_escape(&supervisor_err_log.display().to_string()),
+            xml_escape(&paths.supervisor_log.display().to_string()),
+            xml_escape(&paths.supervisor_err_log.display().to_string()),
         )
     }
 
@@ -705,13 +642,20 @@ terminate() {{
   exit 0
 }}
 
+# The shell defers TERM while a foreground command runs. Even pgrep
+# can stall under load. wait is interruptible and preserves the exit code.
+interruptible() {{
+  "$@" &
+  wait "$!"
+}}
+
 desktop_running() {{
-  pgrep -f "$DESKTOP" >/dev/null 2>&1
+  interruptible pgrep -f "$DESKTOP" >/dev/null 2>&1
 }}
 
 wait_for_existing_desktop() {{
   while desktop_running; do
-    sleep 2
+    interruptible sleep 2
   done
 }}
 
@@ -722,7 +666,10 @@ if [ ! -x "$DESKTOP" ]; then
   exit 0
 fi
 
-mkdir -p "$(dirname "$SINGLETON_SOCKET")" >/dev/null 2>&1 || true
+socket_dir=${{SINGLETON_SOCKET%/*}}
+if [ "$socket_dir" != "$SINGLETON_SOCKET" ] && [ ! -d "$socket_dir" ]; then
+  interruptible mkdir -p "$socket_dir" >/dev/null 2>&1 || true
+fi
 
 while [ -x "$DESKTOP" ]; do
   wait_for_existing_desktop
@@ -735,11 +682,11 @@ while [ -x "$DESKTOP" ]; do
       cleanup
       exit 0
     fi
-    sleep 1
+    interruptible sleep 1
   done
   wait "$child" >/dev/null 2>&1 || true
   child=""
-  sleep 2
+  interruptible sleep 2
 done
 
 cleanup
@@ -792,74 +739,6 @@ cleanup
                 .join("run")
                 .join("aipass-desktop"))
         }
-    }
-
-    fn load_launch_agent(service_name: &str, plist_path: &Path) -> Result<()> {
-        let domain = launchctl_domain()?;
-        let plist = plist_path.to_string_lossy().into_owned();
-        let bootstrap = Command::new("launchctl")
-            .args(["bootstrap", domain.as_str(), plist.as_str()])
-            .status();
-        if !matches!(bootstrap, Ok(status) if status.success()) {
-            let status = Command::new("launchctl")
-                .args(["load", "-w", plist.as_str()])
-                .status()
-                .context("failed to load AIPass LaunchAgent")?;
-            if !status.success() {
-                anyhow::bail!("launchctl load -w failed");
-            }
-        }
-        let service = format!("{domain}/{service_name}");
-        let _ = Command::new("launchctl")
-            .args(["enable", service.as_str()])
-            .status();
-        let _ = Command::new("launchctl")
-            // RunAtLoad may already have started the new supervisor. Do not
-            // kill it again; explicit repair has already unloaded the old job.
-            .args(["kickstart", service.as_str()])
-            .status();
-        Ok(())
-    }
-
-    fn unload_launch_agent(service_name: &str, plist_path: &Path) -> Result<()> {
-        let plist = plist_path.to_string_lossy().into_owned();
-        if let Ok(domain) = launchctl_domain() {
-            let _ = Command::new("launchctl")
-                .args(["bootout", domain.as_str(), plist.as_str()])
-                .status();
-        }
-        let _ = Command::new("launchctl")
-            .args(["remove", service_name])
-            .status();
-        let _ = Command::new("launchctl")
-            .args(["unload", plist.as_str()])
-            .status();
-        Ok(())
-    }
-
-    fn launch_agent_running(service_name: &str) -> bool {
-        let Ok(domain) = launchctl_domain() else {
-            return false;
-        };
-        let service = format!("{domain}/{service_name}");
-        Command::new("launchctl")
-            .args(["print", service.as_str()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-
-    fn launchctl_domain() -> Result<String> {
-        let output = Command::new("id")
-            .arg("-u")
-            .output()
-            .context("failed to determine current user id")?;
-        if !output.status.success() {
-            anyhow::bail!("id -u failed");
-        }
-        let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok(format!("gui/{uid}"))
     }
 
     #[cfg(test)]

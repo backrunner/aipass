@@ -1,5 +1,5 @@
 #[path = "tray_lifecycle.rs"]
-mod lifecycle;
+pub(crate) mod lifecycle;
 #[cfg(target_os = "macos")]
 use crate::agent_request_no_unlock_detailed;
 use crate::tray_i18n::{tf, tr};

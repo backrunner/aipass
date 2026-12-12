@@ -27,9 +27,9 @@ mod runtime_lifecycle;
 mod self_install;
 mod singleton;
 mod startup;
+use startup::ensure_agent_resident_async;
 #[cfg(target_os = "macos")]
 use startup::ensure_tray_autostart_for_current_desktop;
-use startup::{ensure_agent_resident_async, ensure_agent_running_for_desktop_inner};
 pub(crate) use startup::{
     ensure_agent_running_for_desktop, install_tray_autostart_for_current_desktop,
 };
@@ -2006,7 +2006,7 @@ pub fn run() {
             }
             RunEvent::ExitRequested { api, code, .. } => {
                 let _ = persist_window_size(app);
-                let explicitly_allowed = ALLOW_PROCESS_EXIT.swap(false, Ordering::SeqCst);
+                let explicitly_allowed = ALLOW_PROCESS_EXIT.load(Ordering::SeqCst);
                 if code.is_some() || explicitly_allowed {
                     let _ = logging::log_event("desktop.exit.allowed", &[]);
                 } else {
@@ -2015,10 +2015,7 @@ pub fn run() {
                     activate_window_target(app, "tray");
                 }
             }
-            RunEvent::Exit => {
-                let _ = secret_clipboard::clear_now();
-                let _ = logging::log_event("desktop.exit.completed", &[]);
-            }
+            RunEvent::Exit => tray::lifecycle::finish_exit(app),
             _ => {}
         });
 }

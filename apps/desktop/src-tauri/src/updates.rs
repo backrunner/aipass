@@ -512,9 +512,12 @@ fn restore_agent_after_update_failure(app: &AppHandle) {
     let _ = crate::ensure_agent_running_for_desktop(&client);
     #[cfg(target_os = "macos")]
     {
-        if crate::runtime_check::active() {
+        if crate::runtime_check::active() || !crate::singleton::should_install_tray_autostart() {
             return;
         }
+        let Ok(_registering) = crate::runtime_lifecycle::RUNTIME.register() else {
+            return;
+        };
         if let Ok(desktop_binary) = std::env::current_exe() {
             let _ = crate::ensure_tray_autostart_for_current_desktop(
                 &desktop_binary,

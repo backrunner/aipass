@@ -539,12 +539,12 @@ Newest entries last within each section.
 - **Guardrail**: add new persistent user state to both backup and restore through the shared list. Test export/import/decrypt round trips and explicitly assert whether each local file enters sync snapshots.
 - **Watch points**: vault `BACKUP_ROOT_FILES`, `sync_path_allowed`, agent pricing state and server configuration.
 
-### Tray quit must finish startup before unloading supervision
-- **Symptom**: quitting from the tray could launch another desktop once.
-- **Root cause**: `src-tauri/src/tray_lifecycle.rs` stopped supervision outside the runtime lifecycle guard while startup/repair could register it again; the stop helper also sent Quit to the caller's own singleton.
-- **Fix**: drain startup under the lifecycle write lock, mark the runtime terminal, suspend and verify the supervisor without killing its child, then exit once. A failed unload keeps the application alive and allows retry.
-- **Guardrail**: reject startup, watchdog repairs and updates after terminal quit. Exercise both the concurrency regression in `runtime_lifecycle.rs` and supervisor-unload/child-exit/no-relaunch in `autostart/imp/tests.rs`.
-- **Watch points**: desktop startup, tray repair, updates, singleton exit and macOS LaunchAgent suspension.
+### Tray quit must drain registration and retire matching legacy supervisors
+- **Symptom**: Quit waited on a background sync, then a second supervisor reopened the app and macOS reported another background item change.
+- **Root cause**: `autostart.rs:151,351` left pre-rename `dev.aipass.desktop.tray.*` jobs loaded and rewrote both files whenever the current service was unloaded. `startup.rs:10` held the quit guard through Agent readiness. The shell deferred TERM during foreground sleeps. AppKit termination could bypass the tray action.
+- **Fix**: verify legacy ownership, suspend the tray without killing its child, interrupt supervisor waits and reuse unchanged files. Drain only registration for quit and both registration and readiness for updates. Share shutdown with native termination and keep failed quit retryable.
+- **Guardrail**: run the blocked-probe, registration and update regressions in `runtime_lifecycle.rs`. In `autostart/imp/tests.rs`, verify legacy child survival, no relaunch after quit, isolation from other installations and unchanged file identities on reactivation.
+- **Watch points**: startup, failed-update recovery, tray repair, AppKit exit, singleton replacement and both macOS service labels.
 
 ### Display and edit must share API observations and field positions
 - **Symptom**: editing replaced the header/body layout and exposed API-derived quota as editable inputs; saving could send an obsolete quota draft.

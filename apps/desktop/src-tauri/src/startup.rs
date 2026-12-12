@@ -7,11 +7,7 @@ use std::{path::Path, thread};
 use tauri::AppHandle;
 
 pub(crate) fn ensure_agent_running_for_desktop(client: &AgentClient) -> Result<(), String> {
-    let _starting = runtime_lifecycle::RUNTIME.start()?;
-    ensure_agent_running_for_desktop_inner(client)
-}
-
-pub(crate) fn ensure_agent_running_for_desktop_inner(client: &AgentClient) -> Result<(), String> {
+    let _probe = runtime_lifecycle::RUNTIME.agent()?;
     if runtime_check::active() {
         return client
             .ensure_running_for_desktop_companion()
@@ -81,9 +77,6 @@ pub(crate) fn ensure_tray_autostart_for_current_desktop(
 
 pub(crate) fn ensure_agent_resident_async(app: AppHandle) {
     thread::spawn(move || {
-        let Ok(_starting) = runtime_lifecycle::RUNTIME.start() else {
-            return;
-        };
         let client = match agent_client(&app) {
             Ok(client) => client,
             Err(err) => {
@@ -93,10 +86,13 @@ pub(crate) fn ensure_agent_resident_async(app: AppHandle) {
         };
 
         if runtime_check::active() {
-            let _ = ensure_agent_running_for_desktop_inner(&client);
+            let _ = ensure_agent_running_for_desktop(&client);
             return;
         }
 
+        let Ok(registering) = runtime_lifecycle::RUNTIME.register() else {
+            return;
+        };
         #[cfg(target_os = "macos")]
         match aipass_agent::agent_binary_path() {
             Ok(agent_binary) => {
@@ -127,7 +123,8 @@ pub(crate) fn ensure_agent_resident_async(app: AppHandle) {
             }
         }
 
-        if let Err(err) = ensure_agent_running_for_desktop_inner(&client) {
+        drop(registering);
+        if let Err(err) = ensure_agent_running_for_desktop(&client) {
             eprintln!("failed to ensure AIPass agent is running: {err}");
         }
         if let Err(err) = repair_bundled_native_host_manifest(&app) {
