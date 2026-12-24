@@ -565,3 +565,283 @@ fn steering_between_parallel_tool_results_stays_on_a_native_responses_route() {
         assert!(convert(to, json!({"model":"model","input":input})).is_ok());
     }
 }
+
+#[test]
+fn reasoning_text_fallback_and_multi_part_joining_work_across_buffered_and_streaming() {
+    let rs_response = json!({
+        "id": "resp_rt",
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [
+            {
+                "type": "reasoning",
+                "summary": [],
+                "content": [
+                    {"type": "reasoning_text", "text": "Step one"},
+                    {"type": "reasoning_text", "text": "Step two"}
+                ]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Answer"}]
+            }
+        ],
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    });
+    let cc = BuiltinConversionPlugin
+        .convert_response(RS, CC, rs_response.clone())
+        .unwrap();
+    assert_eq!(
+        cc["choices"][0]["message"]["reasoning_content"],
+        "Step one\n\nStep two"
+    );
+    let am = BuiltinConversionPlugin
+        .convert_response(RS, AM, rs_response)
+        .unwrap();
+    assert_eq!(am["content"][0]["thinking"], "Step one\n\nStep two");
+
+    let rs_req = json!({
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "reasoning",
+                "summary": [],
+                "content": [
+                    {"type": "reasoning_text", "text": "First"},
+                    {"type": "reasoning_text", "text": "Second"}
+                ]
+            },
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hi"}]},
+            {"type": "message", "role": "user", "content": "Next"}
+        ]
+    });
+    let cc_req = BuiltinConversionPlugin
+        .convert_request(RS, CC, rs_req.clone())
+        .unwrap();
+    assert_eq!(
+        cc_req["messages"][0]["reasoning_content"],
+        "First\n\nSecond"
+    );
+    let am_req = BuiltinConversionPlugin
+        .convert_request(RS, AM, rs_req)
+        .unwrap();
+    assert_eq!(
+        am_req["messages"][0]["content"][0]["text"],
+        "<reasoning>First\n\nSecond</reasoning>"
+    );
+
+    // Streaming: reasoning_text at content_index=0 alongside output_text at content_index=0
+    for to in [CC, AM] {
+        let mut conv = StreamConverter::new(RS, to).unwrap();
+        let mut out = Vec::new();
+        for frame in [
+            json!({"type":"response.created","response":{"id":"resp_s","model":"gpt-5"}}),
+            json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}),
+            json!({"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"Alpha"}),
+            json!({"type":"response.reasoning.delta","output_index":0,"content_index":1,"delta":"Beta"}),
+            json!({"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"Alpha"}),
+            json!({"type":"response.reasoning.done","output_index":0,"content_index":1,"text":"Beta"}),
+            json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Final"}),
+            json!({"type":"response.completed","response":{"id":"resp_s","status":"completed","output":[]}}),
+        ] {
+            out.extend(conv.push_event(&format!("data: {frame}\n\n")).unwrap());
+        }
+        out.extend(conv.finish().unwrap());
+        let parsed = events(out);
+        if to == CC {
+            let reasoning: String = parsed
+                .iter()
+                .filter_map(|v| v["choices"][0]["delta"]["reasoning_content"].as_str())
+                .collect();
+            let text: String = parsed
+                .iter()
+                .filter_map(|v| v["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(reasoning, "Alpha\n\nBeta");
+            assert_eq!(text, "Final");
+        } else {
+            let thinking: String = parsed
+                .iter()
+                .filter_map(|v| v["delta"]["thinking"].as_str())
+                .collect();
+            let text: String = parsed
+                .iter()
+                .filter_map(|v| v["delta"]["text"].as_str())
+                .collect();
+            assert_eq!(thinking, "Alpha\n\nBeta");
+            assert_eq!(text, "Final");
+        }
+    }
+}
+
+#[test]
+fn deferred_tool_names_stream_cleanly_in_both_directions() {
+    // RS -> CC and RS -> AM when output_item.added omits name and id
+    for to in [CC, AM] {
+        let mut conv = StreamConverter::new(RS, to).unwrap();
+        let mut out = Vec::new();
+        for frame in [
+            json!({"type":"response.created","response":{"id":"resp_t","model":"gpt-5"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"","arguments":""}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"x\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_deferred","name":"lookup","arguments":"{\"x\":1}"}}),
+            json!({"type":"response.completed","response":{"id":"resp_t","status":"completed","output":[]}}),
+        ] {
+            out.extend(conv.push_event(&format!("data: {frame}\n\n")).unwrap());
+        }
+        out.extend(conv.finish().unwrap());
+        let parsed = events(out);
+        if to == CC {
+            let names: String = parsed
+                .iter()
+                .filter_map(|v| {
+                    v["choices"][0]["delta"]["tool_calls"][0]["function"]["name"].as_str()
+                })
+                .collect();
+            let ids: Vec<&str> = parsed
+                .iter()
+                .filter_map(|v| v["choices"][0]["delta"]["tool_calls"][0]["id"].as_str())
+                .collect();
+            assert_eq!(names, "lookup");
+            assert_eq!(ids, vec!["call_deferred"]);
+        } else {
+            let start = parsed
+                .iter()
+                .find(|v| {
+                    v["type"] == "content_block_start" && v["content_block"]["type"] == "tool_use"
+                })
+                .unwrap();
+            assert_eq!(start["content_block"]["id"], "call_deferred");
+            assert_eq!(start["content_block"]["name"], "lookup");
+        }
+    }
+
+    // CC -> RS holds output_item.added until function.name is non-empty, and errors if never provided
+    let mut conv = StreamConverter::new(CC, RS).unwrap();
+    let early = conv
+        .push_event(&format!(
+            "data: {}\n\n",
+            json!({"id":"chatcmpl-1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"","arguments":"{\"a\":"}}]}}]})
+        ))
+        .unwrap();
+    assert!(!events(early)
+        .iter()
+        .any(|v| v["type"] == "response.output_item.added"));
+    let named = conv
+        .push_event(&format!(
+            "data: {}\n\n",
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"run_tool","arguments":"2}"}}]},"finish_reason":"tool_calls"}]})
+        ))
+        .unwrap();
+    let named_events = events(named);
+    assert_eq!(named_events[0]["type"], "response.output_item.added");
+    assert_eq!(named_events[0]["item"]["name"], "run_tool");
+    assert_eq!(
+        named_events[1]["type"],
+        "response.function_call_arguments.delta"
+    );
+    assert_eq!(named_events[1]["delta"], "{\"a\":2}");
+    let finished = events(conv.finish().unwrap());
+    assert_eq!(
+        finished.last().unwrap()["response"]["output"][0]["arguments"],
+        "{\"a\":2}"
+    );
+
+    let mut nameless = StreamConverter::new(CC, RS).unwrap();
+    nameless
+        .push_event(&format!(
+            "data: {}\n\n",
+            json!({"id":"chatcmpl-2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]})
+        ))
+        .unwrap();
+    assert!(nameless.finish().is_err());
+}
+
+#[test]
+fn object_input_image_inline_files_tool_id_dedup_thinking_and_hyphen_filter_work() {
+    // Object-shaped input_image.image_url & inline data: input_file / file
+    let rs_media = json!({
+        "model": "claude-sonnet-4-5",
+        "max_output_tokens": 4096,
+        "reasoning": {"effort": "high"},
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_image", "image_url": {"url": "data:image/png;base64,AA==", "detail": "high"}},
+                {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0=", "filename": "doc.pdf"},
+                {"type": "input_file", "file_data": "data:image/jpeg;base64,/9j/"}
+            ]
+        }]
+    });
+    let cc_from_rs = BuiltinConversionPlugin
+        .convert_request(RS, CC, rs_media.clone())
+        .unwrap();
+    assert_eq!(
+        cc_from_rs["messages"][0]["content"][0]["image_url"],
+        json!({"url": "data:image/png;base64,AA==", "detail": "high"})
+    );
+    assert_eq!(cc_from_rs["messages"][0]["content"][1]["type"], "file");
+
+    let am_from_rs = BuiltinConversionPlugin
+        .convert_request(RS, AM, rs_media)
+        .unwrap();
+    assert_eq!(am_from_rs["messages"][0]["content"][0]["type"], "image");
+    assert_eq!(am_from_rs["messages"][0]["content"][1]["type"], "document");
+    assert_eq!(
+        am_from_rs["messages"][0]["content"][1]["source"]["media_type"],
+        "application/pdf"
+    );
+    assert_eq!(am_from_rs["messages"][0]["content"][2]["type"], "image");
+    // claude-sonnet-4-5 uses enabled budget_tokens without output_config.effort
+    assert_eq!(am_from_rs["thinking"]["type"], "enabled");
+    assert!(am_from_rs["thinking"]["budget_tokens"].as_u64().unwrap() < 4096);
+    assert!(am_from_rs.get("output_config").is_none());
+
+    // claude-opus-4-6 clamps xhigh -> max
+    let am_46 = BuiltinConversionPlugin
+        .convert_request(
+            CC,
+            AM,
+            json!({"model": "claude-opus-4-6", "reasoning_effort": "xhigh", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .unwrap();
+    assert_eq!(am_46["thinking"]["type"], "adaptive");
+    assert_eq!(am_46["output_config"]["effort"], "max");
+
+    // Colliding tool call IDs are deduplicated and remapped to matching tool outputs
+    let colliding = json!({
+        "model": "gpt-5",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "dup_id", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "dup_id", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "dup_id", "content": "res1"},
+            {"role": "tool", "tool_call_id": "dup_id", "content": "res2"}
+        ]
+    });
+    let rs_dedup = BuiltinConversionPlugin
+        .convert_request(CC, RS, colliding.clone())
+        .unwrap();
+    assert_eq!(rs_dedup["input"][0]["call_id"], "dup_id");
+    assert_eq!(rs_dedup["input"][1]["call_id"], "dup_id_2");
+    assert_eq!(rs_dedup["input"][2]["call_id"], "dup_id");
+    assert_eq!(rs_dedup["input"][3]["call_id"], "dup_id_2");
+
+    // Hyphenated content-filter maps consistently
+    let cc_filtered = json!({"choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"content-filter"}]});
+    assert_eq!(
+        BuiltinConversionPlugin
+            .convert_response(CC, AM, cc_filtered.clone())
+            .unwrap()["stop_reason"],
+        "refusal"
+    );
+    assert_eq!(
+        BuiltinConversionPlugin
+            .convert_response(CC, RS, cc_filtered)
+            .unwrap()["incomplete_details"]["reason"],
+        "content_filter"
+    );
+}

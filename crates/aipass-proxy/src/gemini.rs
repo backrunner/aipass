@@ -2,6 +2,8 @@
 use super::*;
 use serde_json::{json, Value};
 
+mod thinking;
+
 const CALL_PREFIX: &str = "call_aipass_gemini_";
 type NativeTurn = Arc<Mutex<Vec<Value>>>;
 
@@ -70,6 +72,13 @@ impl SignatureLedger {
     }
 }
 
+fn parse_inline_data_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.trim().strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(";base64,")?;
+    let mime = meta.split(';').next()?.trim();
+    (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
+}
+
 fn parts(content: &Value) -> Result<Vec<Value>, String> {
     if let Some(text) = content.as_str() {
         return Ok(if text.is_empty() {
@@ -81,18 +90,45 @@ fn parts(content: &Value) -> Result<Vec<Value>, String> {
     if content.is_null() {
         return Ok(Vec::new());
     }
-    content.as_array().ok_or("invalid Gemini message content")?.iter().map(|p| {
-        match p["type"].as_str() {
+    content
+        .as_array()
+        .ok_or("invalid Gemini message content")?
+        .iter()
+        .map(|p| match p["type"].as_str() {
             Some("text") => Ok(json!({"text":p["text"]})),
             Some("image_url") => {
-                let url = p.pointer("/image_url/url").and_then(Value::as_str).ok_or("image URL missing")?;
-                if let Some((mime,data)) = url.strip_prefix("data:").and_then(|v| v.split_once(";base64,")) {
+                let url = p
+                    .pointer("/image_url/url")
+                    .or_else(|| p.get("image_url"))
+                    .and_then(Value::as_str)
+                    .ok_or("image URL missing")?;
+                if let Some((mime, data)) = parse_inline_data_url(url) {
                     Ok(json!({"inlineData":{"mimeType":mime,"data":data}}))
-                } else { Err("Gemini native image inputs require inline base64 data; remote URLs are not fetched by the proxy".into()) }
+                } else {
+                    Err("Gemini native image inputs require inline base64 data; remote URLs are not fetched by the proxy".into())
+                }
+            }
+            Some("file" | "input_file") => {
+                let file = p.get("file").filter(|v| v.is_object()).unwrap_or(p);
+                let raw = file
+                    .get("file_data")
+                    .or_else(|| file.get("data"))
+                    .or_else(|| file.get("url"))
+                    .and_then(Value::as_str)
+                    .ok_or("Gemini native file inputs require inline data: URLs")?;
+                let Some((mime, data)) = parse_inline_data_url(raw) else {
+                    return Err("Gemini native file inputs require base64 data: URLs".into());
+                };
+                let lower = mime.to_ascii_lowercase();
+                if lower.starts_with("image/") || lower == "application/pdf" {
+                    Ok(json!({"inlineData":{"mimeType":lower,"data":data}}))
+                } else {
+                    Err("Gemini native file inputs support image/* and application/pdf".into())
+                }
             }
             _ => Err("unsupported Gemini content part".into()),
-        }
-    }).collect()
+        })
+        .collect()
 }
 
 pub(crate) fn prepare(
@@ -287,36 +323,50 @@ pub(crate) fn prepare(
             },
         );
     }
-    if let Some(effort) = body.get("reasoning_effort").and_then(Value::as_str) {
-        let config = if model.starts_with("gemini-2.5") {
-            json!({"thinkingBudget":match effort {"none"=>0,"low"=>1024,"medium"=>8192,_=>24576},"includeThoughts":true})
-        } else {
-            json!({"thinkingLevel":if effort == "none" {"minimal"} else {effort},"includeThoughts":true})
-        };
-        generation.insert("thinkingConfig".into(), config);
-    }
-    if let Some(config) = body.pointer("/extra_body/google/thinking_config") {
-        if generation.contains_key("thinkingConfig") {
-            return Err("conflicting Gemini thinking controls".into());
-        }
-        generation.insert("thinkingConfig".into(), config.clone());
-    }
+    thinking::configure(model, &body, &mut generation)?;
     if let Some("json_object" | "json_schema") = body
         .pointer("/response_format/type")
         .and_then(Value::as_str)
     {
         generation.insert("responseMimeType".into(), json!("application/json"));
         if let Some(schema) = body.pointer("/response_format/json_schema/schema") {
-            generation.insert("responseJsonSchema".into(), schema.clone());
+            let mut schema = schema.clone();
+            aipass_proxy_conversion::schema_refs::break_required_ref_cycles(&mut schema);
+            generation.insert("responseJsonSchema".into(), schema);
         }
     }
     out["generationConfig"] = json!(generation);
     if let Some(tools) = body["tools"].as_array() {
-        let declarations = tools.iter().map(|t| {
-            if t["type"] != "function" { return Err("Gemini supports function tools on this route"); }
-            Ok(json!({"name":t["function"]["name"],"description":t["function"]["description"],"parametersJsonSchema":t["function"]["parameters"]}))
-        }).collect::<Result<Vec<_>,_>>()?;
-        out["tools"] = json!([{"functionDeclarations":declarations}]);
+        let mut declarations = Vec::with_capacity(tools.len());
+        for t in tools {
+            if t["type"] != "function" {
+                return Err("Gemini supports function tools on this route".into());
+            }
+            let func = &t["function"];
+            let name = func["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("Gemini function tool requires a non-empty name")?;
+            let mut decl = serde_json::Map::new();
+            decl.insert("name".into(), json!(name));
+            if let Some(desc) = func.get("description").filter(|v| !v.is_null()) {
+                decl.insert("description".into(), desc.clone());
+            }
+            if let Some(params) = func
+                .get("parameters")
+                .or_else(|| func.get("parametersJsonSchema"))
+                .filter(|v| !v.is_null())
+            {
+                let mut schema = params.clone();
+                aipass_proxy_conversion::schema_refs::break_required_ref_cycles(&mut schema);
+                decl.insert("parametersJsonSchema".into(), schema);
+            }
+            declarations.push(Value::Object(decl));
+        }
+        if !declarations.is_empty() {
+            out["tools"] = json!([{"functionDeclarations":declarations}]);
+        }
     }
     if let Some(choice) = body.get("tool_choice") {
         out["toolConfig"] = json!({"functionCallingConfig":match choice.as_str() {

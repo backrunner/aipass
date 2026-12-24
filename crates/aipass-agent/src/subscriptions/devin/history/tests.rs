@@ -25,6 +25,7 @@ fn tool_reply() -> Vec<u8> {
         frame(0, &string(10, "synthetic-")),
         frame(0, &string(10, "signed-step")),
         frame(0, &string(21, "gemini")),
+        frame(0, &bytes(7, &[uint(2, 12), uint(3, 6)].concat())),
         frame(0, &uint(5, 10)),
         frame(2, b"{}"),
     ]
@@ -109,6 +110,7 @@ async fn signed_parallel_turn_crosses_three_protocols_and_only_returns_to_its_is
             .unwrap();
         let reply = [
             frame(0, &string(3, "done")),
+            frame(0, &bytes(7, &[uint(2, 8), uint(3, 2)].concat())),
             frame(0, &uint(5, 1)),
             frame(2, b"{}"),
         ]

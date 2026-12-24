@@ -105,3 +105,34 @@ fn schema_walk_changes_patterns_only_and_rejects_unrepresentable_tools() {
         assert!(Adapter::prepare(&mut json!({"tools":[tool]})).is_err());
     }
 }
+
+#[test]
+fn tool_search_items_get_deterministic_ids_and_output_encrypted_content_is_stripped() {
+    let mut body = json!({
+        "model": "grok-4.7",
+        "include": ["reasoning.encrypted_content", "output.encrypted_content"],
+        "input": [
+            {"type": "tool_search_call", "call_id": "call_ts1", "execution": "client", "arguments": {"query": "x"}},
+            {"type": "tool_search_output", "call_id": "call_ts1", "execution": "client", "tools": []},
+            {"type": "tool_search_call", "id": "tsc_existing", "call_id": "call_ts2", "arguments": {"query": "y"}},
+            {"type": "tool_search_call", "call_id": "toolu_01:ab/c", "arguments": {"query": "z"}}
+        ]
+    });
+    let mut second = body.clone();
+    Adapter::prepare(&mut body).unwrap();
+    Adapter::prepare(&mut second).unwrap();
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body["input"][0]["id"], "tsc_ts1");
+    assert_eq!(body["input"][1]["id"], "tso_ts1");
+    assert_eq!(body["input"][2]["id"], "tsc_existing");
+    let hashed_id = body["input"][3]["id"].as_str().unwrap();
+    assert!(hashed_id.starts_with("tsc_") && hashed_id.len() == 28);
+    assert_eq!(body, second);
+
+    let mut only_output_enc = json!({
+        "model": "grok-4.7",
+        "include": ["output.encrypted_content"]
+    });
+    Adapter::prepare(&mut only_output_enc).unwrap();
+    assert!(only_output_enc.get("include").is_none());
+}

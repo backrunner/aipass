@@ -480,7 +480,7 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
             "idc"=>c.client.post(format!("https://oidc.{region}.amazonaws.com/token")).json(&json!({"clientId":before["clientId"],"clientSecret":before["clientSecret"],"refreshToken":before["refresh"],"grantType":"refresh_token"})),
             "external-idp"=>{let url=url::Url::parse(s(&before,"tokenURL")).map_err(|_|"invalid Kiro identity provider endpoint")?;if url.scheme()!="https"||!url.username().is_empty()||url.password().is_some(){return Err("invalid Kiro identity provider endpoint".into());}c.client.post(url).form(&[("grant_type","refresh_token"),("client_id",s(&before,"clientId")),("refresh_token",s(&before,"refresh"))])},
             _=>c.client.post(format!("https://prod.{region}.auth.desktop.kiro.dev/refreshToken")).header("User-Agent",concat!("AIPass/",env!("CARGO_PKG_VERSION"))).json(&json!({"refreshToken":before["refresh"]}))};
-        let t = json_request(req).await?;
+        let t = c.refresh_json("refresh", req).await?;
         let external = before["method"] == "external-idp";
         let access = s(
             &t,
@@ -527,42 +527,110 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     }
     profile(c).await
 }
-pub(super) async fn models(c: &mut Context) -> Result<Value> {
-    let v = management(
-        c,
-        "List-Available-Models",
-        None,
-        None,
-        &[
-            ("origin", "KIRO_CLI"),
-            ("profileArn", s(&c.auth, "profileArn")),
-        ],
-    )
-    .await?;
-    let mut out = json!({});
-    for m in v["models"].as_array().into_iter().flatten() {
-        let id = s(m, "modelId");
-        if id.is_empty() {
-            continue;
+const MAX_MODEL_PAGES: usize = 20;
+
+fn models_page_request(c: &Context, next_token: Option<&str>) -> Result<RequestBuilder> {
+    let base = format!("https://management.{}.kiro.dev", region(c)?);
+    if c.auth["type"] == "api" {
+        let mut payload = json!({"origin": "KIRO_CLI"});
+        if let Some(tok) = next_token.filter(|s| !s.is_empty()) {
+            payload["nextToken"] = json!(tok);
         }
-        let mut item = model(
-            id,
-            m["modelName"].as_str().unwrap_or(id),
-            "anthropic",
-            "https://runtime.us-east-1.kiro.dev",
-            m["tokenLimits"]["maxInputTokens"].as_u64().unwrap_or(0),
-            m["tokenLimits"]["maxOutputTokens"].as_u64().unwrap_or(0),
-        );
-        item["reasoning"] = json!(id.contains("claude") || id == "auto");
-        item["attachment"] = json!(m["supportedInputTypes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|s| s.eq_ignore_ascii_case("image")));
-        out[id] = item;
+        return Ok(signed(c, c.client.post(format!("{base}/")))?
+            .header("Content-Type", "application/x-amz-json-1.0")
+            .header(
+                "X-Amz-Target",
+                "KiroControlPlaneBearerService.ListAvailableModels",
+            )
+            .query(&[("origin", "KIRO_CLI")])
+            .json(&payload));
     }
-    Ok(out)
+    let mut query = vec![
+        ("origin", "KIRO_CLI"),
+        ("profileArn", s(&c.auth, "profileArn")),
+    ];
+    if let Some(tok) = next_token.filter(|s| !s.is_empty()) {
+        query.push(("nextToken", tok));
+    }
+    Ok(signed(c, c.client.get(format!("{base}/List-Available-Models")))?.query(&query))
+}
+
+fn decode_model_pages(pages: &[Value]) -> Result<Value> {
+    if pages.len() > MAX_MODEL_PAGES {
+        return Err("Kiro model pagination exceeded 20 pages".into());
+    }
+    let mut out = serde_json::Map::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    for (idx, v) in pages.iter().enumerate() {
+        let arr = v
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or("Kiro returned no models array")?;
+        for m in arr {
+            let id = s(m, "modelId");
+            if id.is_empty() || out.contains_key(id) {
+                continue;
+            }
+            let mut item = model(
+                id,
+                m["modelName"].as_str().unwrap_or(id),
+                "anthropic",
+                "https://runtime.us-east-1.kiro.dev",
+                m["tokenLimits"]["maxInputTokens"].as_u64().unwrap_or(0),
+                m["tokenLimits"]["maxOutputTokens"].as_u64().unwrap_or(0),
+            );
+            item["reasoning"] = json!(id.contains("claude") || id == "auto");
+            item["attachment"] = json!(m["supportedInputTypes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|s| s.eq_ignore_ascii_case("image")));
+            out.insert(id.to_owned(), item);
+        }
+        if let Some(tok) = v["nextToken"].as_str().filter(|s| !s.is_empty()) {
+            if !seen_tokens.insert(tok.to_owned()) {
+                return Err("Kiro model pagination returned a duplicate nextToken".into());
+            }
+            if idx + 1 == MAX_MODEL_PAGES {
+                return Err("Kiro model pagination exceeded 20 pages".into());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("Kiro listed no models".into());
+    }
+    Ok(Value::Object(out))
+}
+
+pub(super) async fn models(c: &mut Context) -> Result<Value> {
+    let mut pages = Vec::new();
+    let mut seen_tokens = std::collections::HashSet::new();
+    let mut next_token: Option<String> = None;
+    loop {
+        if pages.len() >= MAX_MODEL_PAGES {
+            return Err("Kiro model pagination exceeded 20 pages".into());
+        }
+        let page = json_request(models_page_request(c, next_token.as_deref())?).await?;
+        if !page["models"].is_array() {
+            return Err("Kiro returned no models array".into());
+        }
+        let next = page["nextToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        pages.push(page);
+        match next {
+            Some(tok) => {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err("Kiro model pagination returned a duplicate nextToken".into());
+                }
+                next_token = Some(tok);
+            }
+            None => break,
+        }
+    }
+    decode_model_pages(&pages)
 }
 pub(super) async fn usage(c: &mut Context) -> Result<Value> {
     let v = json_request(usage_request(c)?).await?;
@@ -587,37 +655,137 @@ fn usage_request(c: &Context) -> Result<RequestBuilder> {
         ]),
     )
 }
+fn format_unix_secs(secs: Option<f64>) -> Option<String> {
+    secs.filter(|n| *n > 0.0)
+        .and_then(|n| time::OffsetDateTime::from_unix_timestamp(n as i64).ok())
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+}
 fn parse_usage(v: &Value) -> Result<Value> {
+    parse_usage_at(v, now())
+}
+fn parse_usage_at(v: &Value, now_ms: u64) -> Result<Value> {
+    let overage_on = v["overageConfiguration"]["overageStatus"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("ENABLED"))
+        || v["overageConfiguration"]["overageEnabled"] == true;
     let mut windows = vec![];
     for u in v["usageBreakdownList"].as_array().into_iter().flatten() {
-        for (name, x, reset) in [
-            (
-                u["displayNamePlural"].as_str().unwrap_or("Credits"),
-                u,
-                u["nextDateReset"].as_f64().or(v["nextDateReset"].as_f64()),
-            ),
-            (
-                "Free trial",
-                &u["freeTrialInfo"],
-                u["freeTrialInfo"]["freeTrialExpiry"].as_f64(),
-            ),
-        ] {
-            if name == "Free trial" && x["freeTrialStatus"] != "ACTIVE" {
+        let mut bonus_windows = Vec::new();
+        let mut has_spendable_bonus = false;
+        for b in u["bonuses"].as_array().into_iter().flatten() {
+            let status = b["status"].as_str().unwrap_or("").to_ascii_uppercase();
+            if status.is_empty()
+                || matches!(
+                    status.as_str(),
+                    "EXPIRED" | "REVOKED" | "CANCELLED" | "CANCELED"
+                )
+            {
                 continue;
             }
-            if let Some((limit, used)) = device::percent(&x["usageLimitWithPrecision"])
-                .filter(|n| *n > 0.0)
-                .zip(device::percent(&x["currentUsageWithPrecision"]).filter(|n| *n >= 0.0))
-            {
-                let at = reset
-                    .and_then(|n| time::OffsetDateTime::from_unix_timestamp(n as i64).ok())
-                    .and_then(|t| {
-                        t.format(&time::format_description::well_known::Rfc3339)
-                            .ok()
-                    });
-                windows.push(json!({"name":name,"used":100.0*used/limit,"display":format!("{used:.2} / {limit}"),"resetsAt":at,"span":if name == "Free trial" {None} else {Some(2592000)}}));
+            let Some(limit) = device::percent(&b["usageLimit"]).filter(|n| *n > 0.0) else {
+                continue;
+            };
+            let used = device::percent(&b["currentUsage"])
+                .filter(|n| *n >= 0.0)
+                .unwrap_or(0.0);
+            let exp_secs = device::percent(&b["expiresAt"]).unwrap_or(0.0);
+            if exp_secs > 0.0 && (exp_secs * 1000.0) as u64 <= now_ms {
+                continue;
+            }
+            if status == "ACTIVE" && limit > used {
+                has_spendable_bonus = true;
+            }
+            let b_name = b["displayName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bonus credits");
+            bonus_windows.push(json!({
+                "name": b_name,
+                "used": (100.0 * used / limit).clamp(0.0, 100.0),
+                "display": format!("{used:.2} / {limit}"),
+                "resetsAt": format_unix_secs(Some(exp_secs)),
+                "aside": true
+            }));
+        }
+
+        let name = u["displayNamePlural"]
+            .as_str()
+            .or(u["displayName"].as_str())
+            .unwrap_or("Credits");
+        let reset = format_unix_secs(u["nextDateReset"].as_f64().or(v["nextDateReset"].as_f64()));
+        if let Some((limit, used)) = device::percent(&u["usageLimitWithPrecision"])
+            .filter(|n| *n > 0.0)
+            .zip(device::percent(&u["currentUsageWithPrecision"]).filter(|n| *n >= 0.0))
+        {
+            let cap = if overage_on {
+                device::percent(&u["overageCapWithPrecision"])
+                    .or_else(|| device::percent(&u["overageCap"]))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if overage_on && cap > 0.0 {
+                let in_plan = used.min(limit);
+                windows.push(json!({
+                    "name": name,
+                    "used": 100.0 * in_plan / limit,
+                    "display": format!("{in_plan:.2} / {limit}"),
+                    "resetsAt": reset,
+                    "span": 2592000,
+                    "aside": true
+                }));
+                let over = device::percent(&u["currentOveragesWithPrecision"])
+                    .or_else(|| device::percent(&u["currentOverages"]))
+                    .filter(|n| *n >= 0.0)
+                    .unwrap_or_else(|| (used - limit).max(0.0));
+                let mut over_win = json!({
+                    "name": "Overage",
+                    "used": 100.0 * over / cap,
+                    "display": format!("{over:.2} / {cap}"),
+                    "resetsAt": reset,
+                    "span": 2592000
+                });
+                if over >= cap && has_spendable_bonus {
+                    over_win["aside"] = json!(true);
+                }
+                windows.push(over_win);
+            } else {
+                let mut base_win = json!({
+                    "name": name,
+                    "used": 100.0 * used / limit,
+                    "display": format!("{used:.2} / {limit}"),
+                    "resetsAt": reset,
+                    "span": 2592000
+                });
+                if overage_on || (used >= limit && has_spendable_bonus) {
+                    base_win["aside"] = json!(true);
+                }
+                windows.push(base_win);
             }
         }
+
+        let ft = &u["freeTrialInfo"];
+        if ft["freeTrialStatus"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("ACTIVE"))
+        {
+            if let Some((limit, used)) = device::percent(&ft["usageLimitWithPrecision"])
+                .filter(|n| *n > 0.0)
+                .zip(device::percent(&ft["currentUsageWithPrecision"]).filter(|n| *n >= 0.0))
+            {
+                windows.push(json!({
+                    "name": "Free trial",
+                    "used": 100.0 * used / limit,
+                    "display": format!("{used:.2} / {limit}"),
+                    "resetsAt": format_unix_secs(ft["freeTrialExpiry"].as_f64()),
+                    "span": Value::Null
+                }));
+            }
+        }
+        windows.extend(bonus_windows);
     }
     if windows.is_empty() {
         return Err("Kiro returned no measurable allowance".into());
@@ -713,5 +881,73 @@ mod tests {
         assert!(native_matches(&current, &rotated));
         rotated["profileArn"] = json!("arn:aws:kiro:us-east-1:bob:profile/main");
         assert!(!native_matches(&current, &rotated));
+    }
+    #[test]
+    fn model_pagination_supports_api_key_rpc_dedups_and_rejects_cycles_or_empty() {
+        let (mut c, _, _) = super::super::tests::context(Client::new());
+        c.auth = json!({"type":"api","key":"synthetic","region":"us-east-1"});
+        let req = models_page_request(&c, Some("tok-2"))
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(
+            req.headers()["X-Amz-Target"],
+            "KiroControlPlaneBearerService.ListAvailableModels"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(req.body().unwrap().as_bytes().unwrap()).unwrap(),
+            json!({"origin":"KIRO_CLI","nextToken":"tok-2"})
+        );
+
+        let merged = decode_model_pages(&[
+            json!({"models":[{"modelId":"claude-sonnet-4.5","modelName":"First"}],"nextToken":"p2"}),
+            json!({"models":[{"modelId":"claude-sonnet-4.5","modelName":"Duplicate"},{"modelId":"auto"}]}),
+        ])
+        .unwrap();
+        assert_eq!(merged["claude-sonnet-4.5"]["name"], "First");
+        assert!(merged["auto"].is_object());
+
+        assert!(decode_model_pages(&[json!({})]).is_err());
+        assert!(decode_model_pages(&[json!({"models":[]})]).is_err());
+        assert!(decode_model_pages(&[
+            json!({"models":[{"modelId":"a"}],"nextToken":"loop"}),
+            json!({"models":[{"modelId":"b"}],"nextToken":"loop"})
+        ])
+        .is_err());
+    }
+    #[test]
+    fn bonuses_and_overage_keep_accounts_eligible_past_base_monthly_allowance() {
+        let bonus_active = parse_usage_at(
+            &json!({
+                "usageBreakdownList": [{
+                    "usageLimitWithPrecision": 100,
+                    "currentUsageWithPrecision": 100,
+                    "bonuses": [{"displayName": "Promo", "status": "ACTIVE", "usageLimit": 500, "currentUsage": 50, "expiresAt": 1900000000}]
+                }]
+            }),
+            1_800_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(bonus_active["windows"][0]["aside"], true);
+        assert_eq!(bonus_active["windows"][1]["name"], "Promo");
+        assert_eq!(bonus_active["windows"][1]["aside"], true);
+
+        let overage = parse_usage_at(
+            &json!({
+                "overageConfiguration": {"overageStatus": "ENABLED"},
+                "usageBreakdownList": [{
+                    "usageLimitWithPrecision": 1000,
+                    "currentUsageWithPrecision": 1250,
+                    "overageCapWithPrecision": 1000
+                }]
+            }),
+            1_800_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(overage["windows"][0]["aside"], true);
+        assert_eq!(overage["windows"][1]["name"], "Overage");
+        assert_eq!(overage["windows"][1]["used"], 25.0);
+        assert!(overage["windows"][1].get("aside").is_none());
     }
 }

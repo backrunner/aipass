@@ -1,6 +1,34 @@
 use super::*;
 const API: &str = "https://api.commandcode.ai";
 const BASE: &str = "https://api.commandcode.ai/provider/v1";
+const CLI_VERSION: &str = "1.96.1";
+
+fn cli_get(client: &Client, path: &str, token: &str) -> RequestBuilder {
+    client
+        .get(format!("{API}{path}"))
+        .bearer_auth(token)
+        .header("User-Agent", "cli")
+        .header("x-command-code-version", CLI_VERSION)
+        .header("x-cli-surface", "cli")
+        .header("x-cli-environment", "production")
+}
+
+pub(super) fn provider_session_id(auth: &Value, token: &str, session: &str) -> String {
+    let owner = crate::community::identity(auth)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("key:{:x}", sha2::Sha256::digest(token.as_bytes())));
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"aipass:commandcode:session\0");
+    hasher.update(owner.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
 fn plan_info(id: &str) -> (&'static str, f64) {
     let id = id.to_lowercase().replace('_', "-");
     for (p, name, amount) in [
@@ -57,12 +85,7 @@ pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
     let me = if method == 1 && !s(&a, "userId").is_empty() {
         json!({"user":{"id":a["userId"],"email":a["email"]}})
     } else {
-        json_request(
-            c.client
-                .get(format!("{API}/alpha/whoami"))
-                .bearer_auth(s(&a, "apiKey")),
-        )
-        .await?
+        json_request(cli_get(&c.client, "/v1/whoami", s(&a, "apiKey"))).await?
     };
     Ok(
         json!({"type":"api","key":a["apiKey"],"metadata":{"userId":me["user"]["id"].as_str().or(a["userId"].as_str()),"email":me["user"]["email"],"cli":method==1}}),
@@ -81,13 +104,7 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     if now().saturating_sub(c.auth["metadata"]["planAt"].as_u64().unwrap_or(0)) < 600000 {
         return Ok(());
     }
-    let v = match json_request(
-        c.client
-            .get(format!("{API}/alpha/billing/subscriptions"))
-            .bearer_auth(c.token()?),
-    )
-    .await
-    {
+    let v = match json_request(cli_get(&c.client, "/v1/billing/subscriptions", c.token()?)).await {
         Ok(v) => v,
         Err(_) if c.auth["metadata"]["planAt"].as_u64().unwrap_or(0) > 0 => return Ok(()),
         Err(e) => return Err(e),
@@ -95,17 +112,21 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     if v["success"] == false {
         return Err("Command Code could not read the subscription".into());
     }
-    let d = &v["data"];
+    let mut next = c.auth.clone();
+    apply_subscription(&mut next, &v["data"]);
+    c.save(next).await
+}
+
+fn apply_subscription(auth: &mut Value, d: &Value) {
     let active =
         !s(d, "planId").is_empty() && !matches!(s(d, "status"), "canceled" | "incomplete_expired");
     let id = if active { s(d, "planId") } else { "" };
     let (name, _) = plan_info(id);
-    let mut next = c.auth.clone();
-    if !next["metadata"].is_object() {
-        next["metadata"] = json!({});
+    if !auth["metadata"].is_object() {
+        auth["metadata"] = json!({});
     }
-    next["metadata"]["planId"] = json!(id);
-    next["metadata"]["plan"] = json!(if active {
+    auth["metadata"]["planId"] = json!(id);
+    auth["metadata"]["plan"] = json!(if active {
         if name.is_empty() {
             id
         } else {
@@ -114,8 +135,14 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     } else {
         "No plan"
     });
-    next["metadata"]["planAt"] = json!(now());
-    c.save(next).await
+    if active {
+        auth["metadata"]["currentPeriodStart"] = d["currentPeriodStart"].clone();
+        auth["metadata"]["currentPeriodEnd"] = d["currentPeriodEnd"].clone();
+    } else if let Some(meta) = auth["metadata"].as_object_mut() {
+        meta.remove("currentPeriodStart");
+        meta.remove("currentPeriodEnd");
+    }
+    auth["metadata"]["planAt"] = json!(now());
 }
 fn go(c: &Context) -> bool {
     c.auth["metadata"]["plan"] == "Go"
@@ -174,15 +201,7 @@ pub(super) async fn models(c: &mut Context) -> Result<Value> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let wire = if go(c) || eps.contains(&"/chat/completions") {
-            "chat"
-        } else if eps.contains(&"/responses") {
-            "responses"
-        } else if eps.contains(&"/messages") || id.contains("claude") {
-            "anthropic"
-        } else {
-            "chat"
-        };
+        let wire = select_wire(go(c), id, &eps);
         let known = table["models"]
             .as_array()
             .into_iter()
@@ -217,19 +236,53 @@ pub(super) async fn models(c: &mut Context) -> Result<Value> {
     }
     Ok(out)
 }
+fn select_wire(is_go: bool, id: &str, eps: &[&str]) -> &'static str {
+    if is_go {
+        "chat"
+    } else if eps.contains(&"/messages") || (eps.is_empty() && id.contains("claude")) {
+        "anthropic"
+    } else if eps.contains(&"/responses") {
+        "responses"
+    } else if eps.contains(&"/chat/completions") {
+        "chat"
+    } else if id.contains("claude") {
+        "anthropic"
+    } else {
+        "chat"
+    }
+}
+
+fn period_span(start: &Value, end: &Value) -> Option<u64> {
+    let parse = |s: &str| {
+        time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+    };
+    let s = parse(&device::date(start)?)?;
+    let e = parse(&device::date(end)?)?;
+    u64::try_from((e - s).whole_seconds())
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         .filter(|n| n.is_finite())
 }
 pub(super) async fn usage(c: &mut Context) -> Result<Value> {
-    let v = json_request(
-        c.client
-            .get(format!("{API}/alpha/billing/credits"))
-            .bearer_auth(c.token()?),
-    )
-    .await?;
-    parse_usage(&v, &c.auth["metadata"])
+    let mut metadata = c.auth["metadata"].clone();
+    if metadata["currentPeriodEnd"].is_null() && metadata["plan"] != "No plan" {
+        if let Ok(sub) =
+            json_request(cli_get(&c.client, "/v1/billing/subscriptions", c.token()?)).await
+        {
+            if sub["success"] != false {
+                let mut probe = json!({"metadata": metadata});
+                apply_subscription(&mut probe, &sub["data"]);
+                metadata = probe["metadata"].clone();
+            }
+        }
+    }
+    let v = json_request(cli_get(&c.client, "/v1/billing/credits", c.token()?)).await?;
+    parse_usage(&v, &metadata)
 }
 fn parse_usage(v: &Value, metadata: &Value) -> Result<Value> {
     let mut windows = vec![];
@@ -247,10 +300,8 @@ fn parse_usage(v: &Value, metadata: &Value) -> Result<Value> {
             known = true;
         }
     }
-    let id = v["credits"]["planId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| s(metadata, "planId"));
+    let credit_plan = v["credits"]["planId"].as_str().filter(|s| !s.is_empty());
+    let id = credit_plan.unwrap_or_else(|| s(metadata, "planId"));
     let (plan, monthly) = plan_info(id);
     let mut out = json!({"plan":if plan.is_empty() {s(metadata, "plan")} else {plan}});
     if let Some(current) = number(&v["credits"]["monthlyCredits"])
@@ -258,7 +309,27 @@ fn parse_usage(v: &Value, metadata: &Value) -> Result<Value> {
         .map(|n| n.max(0.0))
     {
         let pool = monthly.max(current) + left - current;
-        windows.push(json!({"name":"Credits","used":100.0*(pool-left)/pool,"display":format!("${:.2} / ${pool:.2}",pool-left)}));
+        let mut credit_window = json!({
+            "name": "Credits",
+            "used": 100.0 * (pool - left) / pool,
+            "display": format!("${:.2} / ${pool:.2}", pool - left)
+        });
+        let same_plan = credit_plan.is_none_or(|cp| {
+            let mp = s(metadata, "planId");
+            mp.is_empty() || cp == mp
+        });
+        if same_plan {
+            if let Some(resets_at) = device::date(&metadata["currentPeriodEnd"]) {
+                credit_window["resetsAt"] = json!(resets_at);
+                if let Some(span) = period_span(
+                    &metadata["currentPeriodStart"],
+                    &metadata["currentPeriodEnd"],
+                ) {
+                    credit_window["span"] = json!(span);
+                }
+            }
+        }
+        windows.push(credit_window);
     }
     if known {
         out["balance"] = json!(format!("${left:.2}"));
@@ -269,14 +340,26 @@ fn parse_usage(v: &Value, metadata: &Value) -> Result<Value> {
     out["windows"] = json!(windows);
     Ok(out)
 }
-pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<()> {
+pub(super) async fn generate(c: &mut Context, m: &Value, mut body: Value) -> Result<()> {
     if !go(c) {
+        let wire = s(m, "wire");
+        let model_id = body["model"]
+            .as_str()
+            .or(m["api"]["id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        aipass_proxy_conversion::providers::commandcode::prepare_provider_request(
+            wire, &model_id, &mut body,
+        );
+        let token = c.token()?;
+        let session_id = provider_session_id(&c.auth, token, &c.session);
         let mut req = c
             .client
-            .post(format!("{BASE}{}", path(s(m, "wire"))))
-            .bearer_auth(c.token()?)
-            .header("x-api-key", c.token()?);
-        if m["wire"] == "anthropic" {
+            .post(format!("{BASE}{}", path(wire)))
+            .bearer_auth(token)
+            .header("x-api-key", token)
+            .header("CommandCode-Session-Id", session_id);
+        if wire == "anthropic" {
             req = req.header("anthropic-version", "2023-06-01");
         }
         return c.pipe(send(req.json(&body)).await?).await;
@@ -300,10 +383,11 @@ pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<
     let req = generate_body(&adjusted, &date, vendor_platform())?;
     let response = send(
         c.client
-            .post(format!("{API}/alpha/generate"))
+            .post(format!("{API}/v1/generate"))
             .bearer_auth(c.token()?)
             .header("User-Agent", "cli")
-            .header("x-command-code-version", "1.72.2")
+            .header("x-command-code-version", CLI_VERSION)
+            .header("x-cli-surface", "cli")
             .header("x-cli-environment", "production")
             .header("x-project-slug", "aipass")
             .header("x-taste-learning", "false")
@@ -346,5 +430,45 @@ mod usage_tests {
         );
         assert!(parse_usage(&json!({}), &json!({})).is_err());
         assert!(parse_usage(&json!({"credits":{"monthlyCredits":"NaN"}}), &json!({})).is_err());
+    }
+    #[test]
+    fn prefers_responses_before_chat_populates_period_span_and_derives_session_uuid() {
+        assert_eq!(
+            select_wire(false, "gpt-6-sol", &["/chat/completions", "/responses"]),
+            "responses"
+        );
+        assert_eq!(
+            select_wire(true, "gpt-6-sol", &["/chat/completions", "/responses"]),
+            "chat"
+        );
+        assert_eq!(
+            select_wire(
+                false,
+                "claude-sonnet-5",
+                &["/chat/completions", "/messages"]
+            ),
+            "anthropic"
+        );
+        let out = parse_usage(
+            &json!({"credits":{"monthlyCredits":60,"purchasedCredits":0,"freeCredits":0}}),
+            &json!({
+                "planId":"individual-goat",
+                "plan":"GOAT",
+                "currentPeriodStart":"2026-09-28T16:16:42.000Z",
+                "currentPeriodEnd":"2026-10-28T16:16:42.000Z"
+            }),
+        )
+        .unwrap();
+        assert_eq!(out["windows"][0]["name"], "Credits");
+        assert_eq!(out["windows"][0]["span"], 30 * 86_400);
+        assert_eq!(out["windows"][0]["resetsAt"], "2026-10-28T16:16:42Z");
+
+        let a1 = json!({"type":"api","key":"k1","metadata":{"userId":"u1"}});
+        let a2 = json!({"type":"api","key":"k2","metadata":{"userId":"u2"}});
+        let sid1 = provider_session_id(&a1, "k1", "conv-1");
+        assert_eq!(sid1, provider_session_id(&a1, "k1", "conv-1"));
+        assert_ne!(sid1, provider_session_id(&a1, "k1", "conv-2"));
+        assert_ne!(sid1, provider_session_id(&a2, "k2", "conv-1"));
+        assert!(uuid::Uuid::parse_str(&sid1).is_ok());
     }
 }

@@ -89,21 +89,6 @@ fn am_thinking(src: &Map<String, Value>, out: &mut Map<String, Value>, to: Proxy
     }
 }
 
-fn openai_thinking(src: &Map<String, Value>, out: &mut Map<String, Value>) {
-    if let Some(effort) = src
-        .get("reasoning_effort")
-        .or_else(|| src.get("reasoning").and_then(|r| r.get("effort")))
-        .and_then(Value::as_str)
-    {
-        if effort == "none" {
-            out.insert("thinking".into(), json!({"type":"disabled"}));
-        } else {
-            out.insert("thinking".into(), json!({"type":"adaptive"}));
-            out.insert("output_config".into(), json!({"effort":effort}));
-        }
-    }
-}
-
 fn object(
     payload: &Value,
     protocol: ProxyProtocol,
@@ -243,9 +228,10 @@ fn am_to_cc(payload: Value) -> Result<Value, ConversionError> {
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| invalid(AM, "missing messages array"))?;
-    let mut generated_ids = 0u64;
+    let mut generated_ids = 0usize;
+    let mut tool_ids = crate::ToolIdTracker::default();
     for message in am_messages {
-        am_message_to_cc(message, &mut messages, &mut generated_ids);
+        am_message_to_cc(message, &mut messages, &mut generated_ids, &mut tool_ids);
     }
     out.insert("messages".into(), Value::Array(messages));
 
@@ -275,7 +261,12 @@ fn am_to_cc(payload: Value) -> Result<Value, ConversionError> {
     Ok(Value::Object(out))
 }
 
-fn am_message_to_cc(message: &Value, out: &mut Vec<Value>, generated_ids: &mut u64) {
+fn am_message_to_cc(
+    message: &Value,
+    out: &mut Vec<Value>,
+    generated_ids: &mut usize,
+    tool_ids: &mut crate::ToolIdTracker,
+) {
     let role = message
         .get("role")
         .and_then(Value::as_str)
@@ -300,18 +291,25 @@ fn am_message_to_cc(message: &Value, out: &mut Vec<Value>, generated_ids: &mut u
                             parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
                         }
                     }
-                    "tool_use" => tool_calls.push(json!({
-                        "id": block.get("id").cloned().unwrap_or_else(|| {
-                            let id = json!(format!("call_conv_{generated_ids}"));
+                    "tool_use" => {
+                        let preferred = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let fallback_idx = *generated_ids;
+                        if preferred.is_none() {
                             *generated_ids += 1;
-                            id
-                        }),
-                        "type": "function",
-                        "function": {
-                            "name": block.get("name").cloned().unwrap_or(Value::Null),
-                            "arguments": json_string(block.get("input").unwrap_or(&Value::Null)),
                         }
-                    })),
+                        let id = tool_ids.claim_call(preferred, "call_conv_", fallback_idx);
+                        tool_calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": {
+                                "name": block.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": json_string(block.get("input").unwrap_or(&Value::Null)),
+                            }
+                        }));
+                    }
                     "thinking" => {
                         reasoning
                             .push_str(block.get("thinking").and_then(Value::as_str).unwrap_or(""));
@@ -327,7 +325,7 @@ fn am_message_to_cc(message: &Value, out: &mut Vec<Value>, generated_ids: &mut u
                         }
                         tool_results.push(json!({
                         "role": "tool",
-                        "tool_call_id": block.get("tool_use_id").cloned().unwrap_or(Value::Null),
+                        "tool_call_id": tool_ids.resolve_output(block.get("tool_use_id")),
                         "content": am_tool_result_text(block.get("content").unwrap_or(&Value::Null)),
                     }));
                     }
@@ -397,9 +395,10 @@ fn am_to_rs(payload: Value) -> Result<Value, ConversionError> {
         .and_then(Value::as_array)
         .ok_or_else(|| invalid(AM, "missing messages array"))?;
     let mut input = Vec::new();
-    let mut generated_ids = 0u64;
+    let mut generated_ids = 0usize;
+    let mut tool_ids = crate::ToolIdTracker::default();
     for message in am_messages {
-        am_message_to_rs(message, &mut input, &mut generated_ids);
+        am_message_to_rs(message, &mut input, &mut generated_ids, &mut tool_ids);
     }
     out.insert("input".into(), Value::Array(input));
 
@@ -427,7 +426,12 @@ fn am_to_rs(payload: Value) -> Result<Value, ConversionError> {
     Ok(Value::Object(out))
 }
 
-fn am_message_to_rs(message: &Value, out: &mut Vec<Value>, generated_ids: &mut u64) {
+fn am_message_to_rs(
+    message: &Value,
+    out: &mut Vec<Value>,
+    generated_ids: &mut usize,
+    tool_ids: &mut crate::ToolIdTracker,
+) {
     let role = message
         .get("role")
         .and_then(Value::as_str)
@@ -460,20 +464,24 @@ fn am_message_to_rs(message: &Value, out: &mut Vec<Value>, generated_ids: &mut u
                             parts.push(json!({"type": "input_image", "image_url": url}));
                         }
                     }
-                    "tool_use" => calls.push(json!({
-                        "type": "function_call",
-                        "call_id": block.get("id").cloned().unwrap_or_else(|| {
-                            let id = json!(format!("call_conv_{generated_ids}"));
+                    "tool_use" => {
+                        let preferred = block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                        let fallback_idx = *generated_ids;
+                        if preferred.is_none() {
                             *generated_ids += 1;
-                            id
-                        }),
-                        "name": block.get("name").cloned().unwrap_or(Value::Null),
-                        "arguments": json_string(block.get("input").unwrap_or(&Value::Null)),
-                    })),
+                        }
+                        let id = tool_ids.claim_call(preferred, "call_conv_", fallback_idx);
+                        calls.push(json!({
+                            "type": "function_call",
+                            "call_id": id,
+                            "name": block.get("name").cloned().unwrap_or(Value::Null),
+                            "arguments": json_string(block.get("input").unwrap_or(&Value::Null)),
+                        }));
+                    }
                     "thinking" => calls.push(json!({"type":"reasoning", "summary":[{"type":"summary_text", "text":block["thinking"]}]})),
                     "tool_result" => calls.push(json!({
                         "type": "function_call_output",
-                        "call_id": block.get("tool_use_id").cloned().unwrap_or(Value::Null),
+                        "call_id": tool_ids.resolve_output(block.get("tool_use_id")),
                         "output": match block.get("content") {
                             Some(Value::Array(blocks)) if blocks.iter().any(|b| block_type(b) == "image") => Value::Array(blocks.iter().filter_map(|b| match block_type(b) {
                                 "text" => Some(json!({"type":"input_text","text":b["text"]})),
@@ -501,13 +509,13 @@ fn am_message_to_rs(message: &Value, out: &mut Vec<Value>, generated_ids: &mut u
 fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
     let src = object(&payload, CC)?;
     let mut out = Map::new();
-    openai_thinking(src, &mut out);
-    pass(src, &mut out, &["model", "stream", "temperature", "top_p"]);
     let max_tokens = src
         .get("max_completion_tokens")
         .or_else(|| src.get("max_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_MAX_TOKENS);
+    validation::apply_openai_thinking(src, &mut out, max_tokens);
+    pass(src, &mut out, &["model", "stream", "temperature", "top_p"]);
     out.insert("max_tokens".into(), json!(max_tokens));
     if let Some(stop) = src.get("stop") {
         let sequences = match stop {
@@ -523,7 +531,8 @@ fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
         .ok_or_else(|| invalid(CC, "missing messages array"))?;
     let mut system_parts: Vec<String> = Vec::new();
     let mut messages: Vec<(String, Vec<Value>)> = Vec::new();
-    let mut generated_ids = 0u64;
+    let mut generated_ids = 0usize;
+    let mut tool_ids = crate::ToolIdTracker::default();
     for message in cc_messages {
         let role = message
             .get("role")
@@ -573,14 +582,14 @@ fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
                                 )
                             }
                         };
-                        let id = call
+                        let preferred = call
                             .get("id")
                             .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
-                                generated_ids += 1;
-                                format!("toolu_conv_{generated_ids}")
-                            });
+                            .filter(|s| !s.is_empty());
+                        if preferred.is_none() {
+                            generated_ids += 1;
+                        }
+                        let id = tool_ids.claim_call(preferred, "toolu_conv_", generated_ids);
                         blocks.push(json!({
                             "type": "tool_use",
                             "id": id,
@@ -598,7 +607,7 @@ fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
                     "user".to_string(),
                     vec![json!({
                         "type": "tool_result",
-                        "tool_use_id": message.get("tool_call_id").cloned().unwrap_or(Value::Null),
+                        "tool_use_id": tool_ids.resolve_output(message.get("tool_call_id")),
                         "content": match message.get("content") { Some(Value::Array(_)) => json!(cc_parts_to_am_blocks(message.get("content"))), _ => json!(cc_content_text(message.get("content")).unwrap_or_default()) },
                     })],
                 ));
@@ -663,6 +672,7 @@ fn cc_parts_to_am_blocks(content: Option<&Value>) -> Vec<Value> {
                         .and_then(Value::as_str)?;
                     Some(json!({"type": "image", "source": data_url_to_am_source(url)}))
                 }
+                Some("file") => validation::inline_file_to_am_block(part),
                 _ => None,
             })
             .collect(),
@@ -755,7 +765,11 @@ fn merge_consecutive(messages: Vec<(String, Vec<Value>)>) -> Vec<Value> {
 fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
     let src = object(&payload, RS)?;
     let mut out = Map::new();
-    openai_thinking(src, &mut out);
+    let max_tokens = src
+        .get("max_output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_MAX_TOKENS);
+    validation::apply_openai_thinking(src, &mut out, max_tokens);
     pass(src, &mut out, &["model", "stream", "temperature", "top_p"]);
     let mut system_parts = Vec::new();
     if let Some(instructions) = src.get("instructions").and_then(Value::as_str) {
@@ -763,14 +777,11 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
             system_parts.push(instructions.to_owned());
         }
     }
-    let max_tokens = src
-        .get("max_output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_MAX_TOKENS);
     out.insert("max_tokens".into(), json!(max_tokens));
 
     let mut messages: Vec<(String, Vec<Value>)> = Vec::new();
-    let mut generated_ids = 0u64;
+    let mut generated_ids = 0usize;
+    let mut tool_ids = crate::ToolIdTracker::default();
     match src.get("input") {
         Some(Value::String(text)) => {
             messages.push((
@@ -790,7 +801,7 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
                         }
                     }
                 } else {
-                    rs_item_to_am(item, &mut messages, &mut generated_ids)?;
+                    rs_item_to_am(item, &mut messages, &mut generated_ids, &mut tool_ids)?;
                 }
             }
         }
@@ -835,19 +846,21 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
 fn rs_item_to_am(
     item: &Value,
     messages: &mut Vec<(String, Vec<Value>)>,
-    generated_ids: &mut u64,
+    generated_ids: &mut usize,
+    tool_ids: &mut crate::ToolIdTracker,
 ) -> Result<(), ConversionError> {
     match item.get("type").and_then(Value::as_str) {
         Some("function_call") => {
             let input = parse_tool_arguments(item.get("arguments"), RS)?;
-            let id = item
+            let preferred = item
                 .get("call_id")
                 .or_else(|| item.get("id"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    *generated_ids += 1;
-                    json!(format!("toolu_conv_{generated_ids}"))
-                });
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if preferred.is_none() {
+                *generated_ids += 1;
+            }
+            let id = tool_ids.claim_call(preferred, "toolu_conv_", *generated_ids);
             messages.push((
                 "assistant".to_string(),
                 vec![json!({
@@ -869,22 +882,13 @@ fn rs_item_to_am(
                 "user".to_string(),
                 vec![json!({
                     "type": "tool_result",
-                    "tool_use_id": item.get("call_id").cloned().unwrap_or(Value::Null),
+                    "tool_use_id": tool_ids.resolve_output(item.get("call_id")),
                     "content": content,
                 })],
             ));
         }
         Some("reasoning") => {
-            let reasoning = item
-                .get("summary")
-                .and_then(Value::as_array)
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
+            let reasoning = crate::reasoning::responses_reasoning(item);
             if !reasoning.is_empty() {
                 messages.push((
                     "assistant".into(),
@@ -928,10 +932,9 @@ fn rs_message_content_to_am(content: Option<&Value>) -> Vec<Value> {
                     Some(json!({"type": "text", "text": part.get("text").cloned().unwrap_or(Value::Null)}))
                 }
                 Some("refusal") => Some(json!({"type":"text","text":part["refusal"]})),
-                Some("input_image") => part
-                    .get("image_url")
-                    .and_then(Value::as_str)
+                Some("input_image") => validation::rs_input_image_url(part)
                     .map(|url| json!({"type": "image", "source": data_url_to_am_source(url)})),
+                Some("input_file") => validation::inline_file_to_am_block(part),
                 _ => None,
             })
             .collect(),

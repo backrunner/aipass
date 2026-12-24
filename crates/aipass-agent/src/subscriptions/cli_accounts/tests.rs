@@ -25,7 +25,7 @@ fn codex_cli_transport_uses_the_shared_catalog_and_auth_contract() {
         request.headers()["user-agent"],
         format!("codex_cli_rs/{version}")
     );
-    assert_eq!(request.headers()["openai-beta"], "responses=experimental");
+    assert!(request.headers().get("openai-beta").is_none());
     assert_eq!(request.headers()["chatgpt-account-id"], "workspace-a");
 }
 #[test]

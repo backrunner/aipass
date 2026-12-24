@@ -1,9 +1,17 @@
 use super::connect::{text, ChatStream, Lines, ToolArguments, MAX_FRAME};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+pub mod schema;
+pub use schema::{
+    build_model_config, classify_error_status, extract_paid_confirm_code,
+    mend_illegal_ref_on_error, mend_tool_schemas_proactively, RefMendStage, SchemaRefCache,
+};
+
 const ALPHABET: &[u8] = b"_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!";
 const NORMAL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-pub const CLIENT_VERSION: &str = "1.1.69";
+pub const CLIENT_VERSION: &str = "1.1.107-hotfix.5";
+pub const STRUCTURED_OUTPUT_TOOL: &str = "StructuredOutput";
+
 pub fn encode_body(bytes: &[u8]) -> String {
     let s: Vec<u8> = STANDARD
         .encode(bytes)
@@ -19,6 +27,7 @@ pub fn encode_body(bytes: &[u8]) -> String {
     let n = s.len() / 3;
     String::from_utf8([&s[s.len() - n..], &s[n..s.len() - n], &s[..n]].concat()).unwrap()
 }
+
 pub fn decode_body(s: &str) -> Result<Vec<u8>, String> {
     let s = s.as_bytes();
     if s.len() > MAX_FRAME || !s.len().is_multiple_of(4) {
@@ -44,6 +53,53 @@ pub fn decode_body(s: &str) -> Result<Vec<u8>, String> {
         .decode(mapped)
         .map_err(|_| "invalid Qoder body encoding".into())
 }
+
+fn format_schema(rf: &Value) -> Option<&Value> {
+    rf.get("json_schema")
+        .and_then(|js| js.get("schema"))
+        .or_else(|| rf.get("schema"))
+        .filter(|s| s.is_object())
+}
+
+pub fn uses_structured_output_tool(chat: &Value) -> bool {
+    let rf = &chat["response_format"];
+    if rf["type"] != "json_schema" {
+        return false;
+    }
+    let Some(schema) = format_schema(rf) else {
+        return false;
+    };
+    if schema["type"] != "object" {
+        return false;
+    }
+    if chat["tool_choice"] == "none" {
+        return true;
+    }
+    !chat["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["type"] == "function"))
+}
+
+fn response_format_instruction(chat: &Value, injected_tool: bool) -> Option<String> {
+    if injected_tool {
+        return None;
+    }
+    let rf = &chat["response_format"];
+    match rf["type"].as_str() {
+        Some("json_schema") => {
+            if let Some(schema) = format_schema(rf) {
+                Some(format!(
+                    "Respond with a single JSON value and nothing else, matching this JSON schema:\n{schema}."
+                ))
+            } else {
+                Some("Respond with a single JSON object and nothing else.".into())
+            }
+        }
+        Some("json_object") => Some("Respond with a single JSON object and nothing else.".into()),
+        _ => None,
+    }
+}
+
 pub fn request(chat: &Value, config: &Value, session: &str, now: u64) -> Result<Value, String> {
     let messages = chat["messages"]
         .as_array()
@@ -54,22 +110,59 @@ pub fn request(chat: &Value, config: &Value, session: &str, now: u64) -> Result<
         .map(|m| text(&m["content"]))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut system=format!("You are a Qoder agent. Use the instructions below and the tools available to you to assist the user.\n\n{system}");
+    let mut system = format!(
+        "You are a Qoder agent. Use the instructions below and the tools available to you to assist the user.\n\n{system}"
+    );
     let mut tools = vec![];
-    if chat["tool_choice"] != "none" {
-        for t in chat["tools"].as_array().into_iter().flatten() {
-            if t["type"] != "function" {
-                return Err("Qoder only supports function tools".into());
+    let structured_tool = uses_structured_output_tool(chat);
+    if structured_tool {
+        let rf = &chat["response_format"];
+        let schema = format_schema(rf)
+            .cloned()
+            .unwrap_or_else(|| json!({"type":"object"}));
+        let said = rf["json_schema"]["description"]
+            .as_str()
+            .or_else(|| rf["description"].as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let description = if said.is_empty() {
+            "Return the answer as this tool's arguments. You MUST call this tool exactly once."
+                .to_owned()
+        } else {
+            format!(
+                "Return the answer as this tool's arguments. You MUST call this tool exactly once. {said}"
+            )
+        };
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": STRUCTURED_OUTPUT_TOOL,
+                "description": description,
+                "parameters": schema
             }
-            tools.push(t.clone());
+        }));
+        system.push_str("\nYou must call an available function in this response.");
+    } else {
+        if chat["tool_choice"] != "none" {
+            for t in chat["tools"].as_array().into_iter().flatten() {
+                if t["type"] != "function" {
+                    return Err("Qoder only supports function tools".into());
+                }
+                tools.push(t.clone());
+            }
+        }
+        if chat["tool_choice"] == "required" && !tools.is_empty() {
+            system.push_str("\nYou must call an available function in this response.");
+        }
+        if chat["tool_choice"].is_object() {
+            return Err("Qoder cannot force a named function".into());
+        }
+        if let Some(instruction) = response_format_instruction(chat, false) {
+            system.push_str("\n\n");
+            system.push_str(&instruction);
         }
     }
-    if chat["tool_choice"] == "required" && !tools.is_empty() {
-        system.push_str("\nYou must call an available function in this response.");
-    }
-    if chat["tool_choice"].is_object() {
-        return Err("Qoder cannot force a named function".into());
-    }
+
     let sys = json!({"type":"text","text":system});
     let mut turns = vec![json!({"role":"system","content":[sys.clone()]})];
     let mut pending_images = vec![];
@@ -137,7 +230,13 @@ pub fn request(chat: &Value, config: &Value, session: &str, now: u64) -> Result<
     let always = tc.is_object() && !tc["enabled"].is_null() && tc["disabled"].is_null();
     let asked = chat["reasoning_effort"].as_str().unwrap_or("");
     let on = thinks && (asked != "none" || always);
-    let mut params = json!({"enable_thinking":on,"max_tokens":chat["max_completion_tokens"].as_u64().or(chat["max_tokens"].as_u64()).unwrap_or(32000)});
+    let mut params = json!({
+        "enable_thinking": on,
+        "max_tokens": chat["max_completion_tokens"]
+            .as_u64()
+            .or(chat["max_tokens"].as_u64())
+            .unwrap_or(32000)
+    });
     let levels: Vec<_> = tc["enabled"]["efforts"]
         .as_object()
         .into_iter()
@@ -193,12 +292,41 @@ pub fn request(chat: &Value, config: &Value, session: &str, now: u64) -> Result<
         last["contents"] = last["content"].clone();
     }
     let request_id = uuid::Uuid::new_v4().to_string();
-    let mut body = json!({"request_id":request_id,"chat_record_id":request_id,"session_id":session,"parameters":params,"business":{"product":"app","version":CLIENT_VERSION,"type":"agent","id":session,"name":"AIPass session","begin_at":now,"stage":"start"},"agent_id":"agent_common","task_id":"common","session_type":"app","model_config":config,"system":[sys],"messages":turns});
+    let model_cfg = build_model_config(config, on);
+    let mut body = json!({
+        "request_id": request_id,
+        "chat_record_id": request_id,
+        "session_id": session,
+        "stream": true,
+        "chat_task": "FREE_INPUT",
+        "is_reply": true,
+        "is_retry": false,
+        "source": 1,
+        "version": "3",
+        "aliyun_user_type": "",
+        "parameters": params,
+        "business": {
+            "product": "app",
+            "version": CLIENT_VERSION,
+            "type": "agent",
+            "id": session,
+            "name": "AIPass session",
+            "begin_at": now,
+            "stage": "start"
+        },
+        "agent_id": "agent_common",
+        "task_id": "common",
+        "session_type": "app",
+        "model_config": model_cfg,
+        "system": [sys],
+        "messages": turns
+    });
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
     Ok(body)
 }
+
 fn parse_call(raw: &str) -> Result<(String, Value), String> {
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         if let Some(name) = v["name"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -237,6 +365,7 @@ fn parse_call(raw: &str) -> Result<(String, Value), String> {
     }
     Ok((name.into(), args))
 }
+
 #[derive(Default)]
 struct NativeTool {
     index: usize,
@@ -244,29 +373,69 @@ struct NativeTool {
     name: String,
     arguments: ToolArguments,
 }
+
 pub struct QoderStream {
     status: Option<u16>,
+    last_error: String,
     lines: Lines,
     chat: ChatStream,
     buffer: String,
     in_call: bool,
     finish: String,
     usage: Option<Value>,
+    charged_credit: Option<f64>,
     native: std::collections::HashMap<u64, NativeTool>,
+    structured_output: bool,
+    structured_call_index: Option<usize>,
+    held_text: String,
 }
+
 impl QoderStream {
     pub fn new(model: &str, id: &str) -> Self {
         Self {
             status: None,
+            last_error: String::new(),
             lines: Lines::default(),
             chat: ChatStream::new(model, id),
             buffer: String::new(),
             in_call: false,
             finish: String::new(),
             usage: None,
+            charged_credit: None,
             native: std::collections::HashMap::new(),
+            structured_output: false,
+            structured_call_index: None,
+            held_text: String::new(),
         }
     }
+
+    pub fn for_request(model: &str, id: &str, chat: &Value) -> Self {
+        let mut s = Self::new(model, id);
+        s.structured_output = uses_structured_output_tool(chat);
+        s
+    }
+
+    pub fn last_error(&self) -> &str {
+        &self.last_error
+    }
+
+    fn emit_content(&mut self, part: &str) -> Result<Vec<Vec<u8>>, String> {
+        if part.is_empty() {
+            return Ok(vec![]);
+        }
+        if self.structured_output {
+            if self.structured_call_index.is_none() {
+                if self.held_text.len().saturating_add(part.len()) > MAX_FRAME {
+                    return Err("Qoder structured output buffer exceeds limit".into());
+                }
+                self.held_text.push_str(part);
+            }
+            Ok(vec![])
+        } else {
+            Ok(self.chat.delta(json!({"content": part})))
+        }
+    }
+
     fn text(&mut self, text: &str) -> Result<Vec<Vec<u8>>, String> {
         self.buffer.push_str(text);
         if self.buffer.len() > MAX_FRAME {
@@ -284,11 +453,19 @@ impl QoderStream {
                 self.buffer = self.buffer[i + tag.len()..].into();
                 if self.in_call {
                     let (name, args) = parse_call(&part)?;
-                    let index = self.chat.tools;
-                    self.chat.tools += 1;
-                    out.extend(self.chat.delta(json!({"tool_calls":[{"index":index,"id":format!("{}_tool_{index}",self.chat.id),"type":"function","function":{"name":name,"arguments":args.to_string()}}]})));
+                    if self.structured_output {
+                        if self.structured_call_index.is_none() {
+                            self.structured_call_index = Some(0);
+                            self.held_text.clear();
+                            out.extend(self.chat.delta(json!({"content": args.to_string()})));
+                        }
+                    } else {
+                        let index = self.chat.tools;
+                        self.chat.tools += 1;
+                        out.extend(self.chat.delta(json!({"tool_calls":[{"index":index,"id":format!("{}_tool_{index}",self.chat.id),"type":"function","function":{"name":name,"arguments":args.to_string()}}]})));
+                    }
                 } else if !part.is_empty() {
-                    out.extend(self.chat.delta(json!({"content":part})));
+                    out.extend(self.emit_content(&part)?);
                 }
                 self.in_call = !self.in_call;
                 continue;
@@ -300,14 +477,28 @@ impl QoderStream {
                     .unwrap_or(0);
                 let n = self.buffer.len() - keep;
                 if n > 0 {
-                    out.extend(self.chat.delta(json!({"content":self.buffer[..n]})));
+                    let chunk = self.buffer[..n].to_owned();
                     self.buffer = self.buffer[n..].into();
+                    out.extend(self.emit_content(&chunk)?);
                 }
             }
             break;
         }
         Ok(out)
     }
+
+    fn take_final_usage(&mut self) -> Option<Value> {
+        let mut usage = self.usage.take()?;
+        if let Some(obj) = usage.as_object_mut() {
+            obj.remove("credits");
+            obj.remove("original_credits");
+            if let Some(credit) = self.charged_credit.take() {
+                obj.insert("credit".into(), json!(credit));
+            }
+        }
+        Some(usage)
+    }
+
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         if self.chat.done {
             return Ok(vec![]);
@@ -315,6 +506,7 @@ impl QoderStream {
         let lines = self.lines.push(data)?;
         self.decode(lines)
     }
+
     fn decode(&mut self, lines: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, String> {
         let mut out = vec![];
         for line in lines {
@@ -337,17 +529,18 @@ impl QoderStream {
             if code.is_some_and(|v| v == 406 || v == "406")
                 || (env["statusCodeValue"] == 406 && code.is_none())
             {
-                out.extend(self.chat.stop("content_filter", self.usage.take())?);
+                let usage = self.take_final_usage();
+                out.extend(self.chat.stop("content_filter", usage)?);
                 break;
             }
             if env["statusCodeValue"].as_u64().is_some_and(|n| n != 200) {
-                let code = env["statusCodeValue"].as_u64().unwrap_or(502);
-                self.status = Some(if (400..600).contains(&code) {
-                    code as u16
-                } else {
-                    super::failure_status(&env.to_string())
-                });
-                return Err("Qoder returned a stream error".into());
+                let raw_code = env["statusCodeValue"].as_u64().unwrap_or(502);
+                let http_status = u16::try_from(raw_code).unwrap_or(502);
+                let raw_env = env.to_string();
+                let (classified, msg) = classify_error_status(http_status, &raw_env);
+                self.status = Some(classified);
+                self.last_error = raw_env;
+                return Err(msg);
             }
             let chunk = parsed
                 .ok_or("Qoder stream body missing")?
@@ -367,9 +560,15 @@ impl QoderStream {
                 if !self.native.contains_key(&index) && self.native.len() >= 1024 {
                     return Err("Qoder tool count exceeds limit".into());
                 }
-                let next = self.chat.tools;
+                let next = if self.structured_output {
+                    self.native.len()
+                } else {
+                    self.chat.tools
+                };
                 let tool = self.native.entry(index).or_insert_with(|| {
-                    self.chat.tools += 1;
+                    if !self.structured_output {
+                        self.chat.tools += 1;
+                    }
                     NativeTool {
                         index: next,
                         ..Default::default()
@@ -387,23 +586,47 @@ impl QoderStream {
                         field.push_str(value);
                     }
                 }
-                let mut t = t.clone();
-                t["index"] = json!(tool.index);
+                let mut args_piece = None;
                 if let Some(args) = t["function"].get("arguments") {
-                    tool.arguments
-                        .push(args.as_str().ok_or("invalid Qoder tool arguments")?)?;
+                    let s = args.as_str().ok_or("invalid Qoder tool arguments")?;
+                    tool.arguments.push(s)?;
+                    args_piece = Some(s.to_owned());
                 }
-                out.extend(self.chat.delta(json!({"tool_calls":[t]})));
+                let tool_index = tool.index;
+                if self.structured_output {
+                    if self.structured_call_index.is_none() {
+                        self.structured_call_index = Some(tool_index);
+                        self.held_text.clear();
+                    }
+                    if self.structured_call_index == Some(tool_index) {
+                        if let Some(piece) = args_piece.filter(|p| !p.is_empty()) {
+                            out.extend(self.chat.delta(json!({"content": piece})));
+                        }
+                    }
+                } else {
+                    let mut t = t.clone();
+                    t["index"] = json!(tool_index);
+                    out.extend(self.chat.delta(json!({"tool_calls":[t]})));
+                }
             }
             if let Some(reason) = chunk["choices"][0]["finish_reason"].as_str() {
                 self.finish = reason.into();
             }
             if chunk["usage"].is_object() {
+                if chunk["usage"]["credits"].is_number() {
+                    if let Some(c) = chunk["usage"]["credits"]
+                        .as_f64()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                    {
+                        self.charged_credit = Some(c);
+                    }
+                }
                 self.usage = Some(chunk["usage"].clone());
             }
         }
         Ok(out)
     }
+
     pub fn finish(&mut self) -> Result<Vec<Vec<u8>>, String> {
         if self.chat.done {
             return Ok(vec![]);
@@ -423,19 +646,34 @@ impl QoderStream {
             tool.arguments.finish()?;
         }
         if !self.buffer.is_empty() {
-            out.extend(
-                self.chat
-                    .delta(json!({"content":std::mem::take(&mut self.buffer)})),
-            );
+            let tail = std::mem::take(&mut self.buffer);
+            out.extend(self.emit_content(&tail)?);
         }
-        out.extend(self.chat.stop(&self.finish, self.usage.take())?);
+        if self.structured_output
+            && self.structured_call_index.is_none()
+            && !self.held_text.is_empty()
+        {
+            let held = std::mem::take(&mut self.held_text);
+            out.extend(self.chat.delta(json!({"content": held})));
+        }
+        let stop_reason = if self.structured_output && self.finish == "tool_calls" {
+            "stop".to_owned()
+        } else {
+            self.finish.clone()
+        };
+        let usage = self.take_final_usage();
+        out.extend(self.chat.stop(&stop_reason, usage)?);
         Ok(out)
     }
 }
 
 impl super::ProviderStream for QoderStream {
     fn has_output(&self) -> bool {
-        self.chat.begun || self.chat.done || self.in_call || !self.buffer.is_empty()
+        self.chat.begun
+            || self.chat.done
+            || self.in_call
+            || !self.buffer.is_empty()
+            || !self.held_text.is_empty()
     }
     fn push(&mut self, b: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         QoderStream::push(self, b)
@@ -447,151 +685,6 @@ impl super::ProviderStream for QoderStream {
         self.status
     }
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn filtered_frame_seals_the_stream_even_after_partial_tool_text() {
-        let frame = |status, body: &str| {
-            format!(
-                "data: {}\n\n",
-                json!({"statusCodeValue":status,"body":body})
-            )
-        };
-        for denied in [
-            frame(406, "blocked"),
-            frame(200, r#"{"code":"406"}"#),
-            frame(200, r#"{"code":406}"#),
-        ] {
-            let mut stream = QoderStream::new("m", "id");
-            stream
-                .push(
-                    frame(
-                        200,
-                        r#"{"choices":[{"delta":{"content":"<tool_call>partial"}}]}"#,
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
-            let frames = denied
-                + &frame(
-                    200,
-                    r#"{"choices":[{"delta":{"content":"unexpected"},"finish_reason":"stop"}]}"#,
-                );
-            let data = String::from_utf8(stream.push(frames.as_bytes()).unwrap().concat()).unwrap();
-            assert!(data.contains(r#""finish_reason":"content_filter""#));
-            assert!(!data.contains("unexpected"));
-            assert!(stream.finish().unwrap().is_empty());
-        }
-        let mut stream = QoderStream::new("m", "id");
-        assert!(stream
-            .push(frame(406, r#"{"code":"416"}"#).as_bytes())
-            .is_err());
-    }
-    #[test]
-    fn cache_marks_follow_the_native_user_turn_and_never_move_onto_tool_results() {
-        let chat = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"answer"},{"role":"user","content":[{"type":"text","text":"second"},{"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}}]}]});
-        let body = request(&chat, &json!({}), "session", 123).unwrap();
-        assert_eq!(
-            body["messages"][1]["contents"],
-            body["messages"][1]["content"]
-        );
-        assert!(body["messages"][1]["content"][0]["cache_control"].is_null());
-        let last = body["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["contents"], last["content"]);
-        assert_eq!(last["content"][1]["cache_control"]["type"], "ephemeral");
-        assert!(chat["messages"][2]["content"][1]["cache_control"].is_null());
-        let chat = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call","content":"result"}]});
-        let body = request(&chat, &json!({}), "session", 123).unwrap();
-        assert!(!body["messages"].to_string().contains("cache_control"));
-    }
-    #[test]
-    fn native_tool_calls_require_valid_shapes_and_complete_json() {
-        let line = |tool: Value, reason: Value| {
-            format!(
-                "data: {}\n\n",
-                json!({"statusCodeValue":200,"body":json!({"choices":[{"delta":{"tool_calls":[tool]},"finish_reason":reason}]}).to_string()})
-            )
-        };
-        let mut s = QoderStream::new("m", "id");
-        assert!(s.push(line(json!(1), Value::Null).as_bytes()).is_err());
-        let mut s = QoderStream::new("m", "id");
-        s.push(
-            line(
-                json!({"index":0,"id":"call","function":{"name":"calc","arguments":"{\"n\":"}}),
-                json!("tool_calls"),
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        assert!(s.finish().is_err());
-        s.push(
-            line(
-                json!({"index":0,"function":{"arguments":"1}"}}),
-                Value::Null,
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        s.finish().unwrap();
-    }
-    #[test]
-    fn native_tool_identity_can_arrive_in_separate_deltas() {
-        let mut s = QoderStream::new("m", "id");
-        for t in [
-            json!({"index":7,"id":"call","type":"function"}),
-            json!({"index":7,"function":{"name":"calc","arguments":"{}"}}),
-        ] {
-            let line = format!(
-                "data: {}\n\n",
-                json!({"statusCodeValue":200,"body":json!({"choices":[{"delta":{"tool_calls":[t]},"finish_reason":"tool_calls"}]}).to_string()})
-            );
-            s.push(line.as_bytes()).unwrap();
-        }
-        s.finish().unwrap();
-    }
-    #[test]
-    fn late_usage_and_native_tool_indexes_survive_envelopes() {
-        let mut s = QoderStream::new("m", "id");
-        let values = [
-            json!({"choices":[{"delta":{"tool_calls":[{"index":7,"id":"call","type":"function","function":{"name":"calc","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
-            json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}),
-        ];
-        let mut out = vec![];
-        for v in values {
-            let line = format!(
-                "data: {}\n\n",
-                json!({"statusCodeValue":200,"body":v.to_string()})
-            );
-            for p in line.as_bytes().chunks(1) {
-                out.extend(s.push(p).unwrap());
-            }
-        }
-        out.extend(s.finish().unwrap());
-        let text = String::from_utf8(out.concat()).unwrap();
-        assert!(text.contains("\"index\":0"));
-        assert!(text.contains("\"prompt_tokens\":12"));
-    }
-    #[test]
-    fn body_codec_handles_unicode_and_padding() {
-        for value in ["", "a", "你好", "{\"model\":\"Qoder\"}"] {
-            assert_eq!(
-                decode_body(&encode_body(value.as_bytes())).unwrap(),
-                value.as_bytes()
-            );
-        }
-        assert!(decode_body("!!!!!!!?").is_err());
-    }
-    #[test]
-    fn fragmented_xml_calls_are_structured_and_unfinished_ones_fail() {
-        let mut s = QoderStream::new("m", "id");
-        assert!(s.text("<tool_").unwrap().is_empty());
-        let parts = s
-            .text("call><function=calc><parameter=n>3</parameter></function></tool_call>")
-            .unwrap();
-        let joined = String::from_utf8(parts.concat()).unwrap();
-        assert!(joined.contains("calc"));
-        assert!(joined.contains("\\\"n\\\":3"));
-        assert!(s.finish().is_err());
-    }
-}
+mod tests;

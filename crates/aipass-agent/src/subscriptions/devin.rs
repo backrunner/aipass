@@ -144,16 +144,40 @@ async fn families(c: &Context) -> Result<Value> {
     }
     Ok(json!(families))
 }
-pub(super) async fn models(c: &mut Context) -> Result<Value> {
-    let families = match families(c).await {
-        Ok(v) => v,
-        Err(_) => serde_json::from_str(include_str!("devin_families.json"))
-            .map_err(|_| "invalid Devin model metadata")?,
-    };
+async fn live_model_configs(
+    c: &Context,
+) -> Result<Vec<aipass_proxy_conversion::providers::devin::models::ClientModelConfig>> {
+    use aipass_proxy_conversion::providers::devin::models;
+    let response = send(
+        c.client
+            .post(format!(
+                "{}/exa.api_server_pb.ApiServerService/GetCliModelConfigs",
+                server(c)?
+            ))
+            .header("Content-Type", "application/proto")
+            .header("Connect-Protocol-Version", "1")
+            .timeout(Duration::from_secs(15))
+            .body(models::request(c.token()?, vendor_platform())),
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Devin GetCliModelConfigs returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    models::parse_configs(&read_bytes(response, LIMIT).await?)
+}
+
+fn catalog_from_families(families: &Value) -> Value {
+    use aipass_proxy_conversion::providers::devin::models::variant_effort;
     let mut out = json!({});
     for f in families.as_array().into_iter().flatten() {
         let id = s(f, "uid");
         let variants = f["models"].as_array().cloned().unwrap_or_default();
+        if variants.is_empty() {
+            continue;
+        }
         let context = variants
             .iter()
             .filter_map(|m| m["context"].as_u64())
@@ -164,28 +188,116 @@ pub(super) async fn models(c: &mut Context) -> Result<Value> {
             .filter_map(|m| m["output"].as_u64())
             .max()
             .unwrap_or(0);
-        let mut ids = vec![(id.to_owned(), s(f, "label").to_owned())];
+        let family_images = {
+            let mut flags = variants.iter().filter_map(|m| m["images"].as_bool());
+            flags.next().filter(|&first| flags.all(|b| b == first))
+        };
+        let family_free = variants.iter().all(|m| m["free"] == true);
+        let efforts: Vec<&'static str> = {
+            let mut list = Vec::new();
+            for m in &variants {
+                if let Some(eff) = variant_effort(s(m, "id")) {
+                    if !list.contains(&eff) {
+                        list.push(eff);
+                    }
+                }
+            }
+            list
+        };
+
+        struct ModelRow {
+            id: String,
+            name: String,
+            images: Option<bool>,
+            free: bool,
+            efforts: Vec<&'static str>,
+            context: u64,
+            output: u64,
+        }
+        let mut entries = vec![ModelRow {
+            id: id.to_owned(),
+            name: s(f, "label").to_owned(),
+            images: family_images,
+            free: family_free,
+            efforts: efforts.clone(),
+            context,
+            output,
+        }];
         for tier in ["fast", "priority"] {
-            if variants
+            let tier_suffix = format!("-{tier}");
+            let tier_vars: Vec<_> = variants
                 .iter()
-                .any(|m| s(m, "id").ends_with(&format!("-{tier}")))
-            {
-                ids.push((format!("{id}-{tier}"), format!("{} {tier}", s(f, "label"))));
+                .filter(|m| s(m, "id").ends_with(&tier_suffix))
+                .collect();
+            if !tier_vars.is_empty() {
+                let tier_free = tier_vars.iter().all(|m| m["free"] == true);
+                let mut tier_effs = Vec::new();
+                for m in &tier_vars {
+                    if let Some(eff) = variant_effort(s(m, "id")) {
+                        if !tier_effs.contains(&eff) {
+                            tier_effs.push(eff);
+                        }
+                    }
+                }
+                entries.push(ModelRow {
+                    id: format!("{id}-{tier}"),
+                    name: format!("{} {tier}", s(f, "label")),
+                    images: family_images,
+                    free: tier_free,
+                    efforts: tier_effs,
+                    context,
+                    output,
+                });
             }
         }
         for m in &variants {
-            ids.push((s(m, "id").into(), s(m, "name").into()));
+            let vid = s(m, "id");
+            let v_eff = variant_effort(vid).into_iter().collect();
+            entries.push(ModelRow {
+                id: vid.into(),
+                name: s(m, "name").into(),
+                images: m["images"].as_bool().or(family_images),
+                free: m["free"] == true,
+                efforts: v_eff,
+                context: m["context"].as_u64().filter(|n| *n > 0).unwrap_or(context),
+                output: m["output"].as_u64().filter(|n| *n > 0).unwrap_or(output),
+            });
         }
-        for (id, name) in ids {
-            if id.is_empty() {
+        for row in entries {
+            if row.id.is_empty() {
                 continue;
             }
-            let mut item = model(&id, &name, "chat", SERVER, context, output);
+            let mut item = model(&row.id, &row.name, "chat", SERVER, row.context, row.output);
+            if let Some(img) = row.images {
+                item["attachment"] = json!(img);
+            }
+            if row.free {
+                item["free"] = json!(true);
+            }
+            if !row.efforts.is_empty() {
+                let mut vmap = serde_json::Map::new();
+                for e in row.efforts {
+                    vmap.insert(e.into(), json!({"reasoningEffort": e}));
+                }
+                item["variants"] = Value::Object(vmap);
+            }
             item["devin_families"] = json!([f]);
-            out[&id] = item;
+            out[&row.id] = item;
         }
     }
-    Ok(out)
+    out
+}
+
+pub(super) async fn models(c: &mut Context) -> Result<Value> {
+    use aipass_proxy_conversion::providers::devin::models::usable_families;
+    let snapshot: Value = serde_json::from_str(include_str!("devin_families.json"))
+        .map_err(|_| "invalid Devin model metadata")?;
+    if let Ok(configs) = live_model_configs(c).await {
+        let live_families = usable_families(&configs, &snapshot);
+        return Ok(catalog_from_families(&live_families));
+    }
+    let fallback_families = families(c).await.unwrap_or(snapshot);
+    Ok(catalog_from_families(&fallback_families))
 }
 pub(super) async fn usage(c: &mut Context) -> Result<Value> {
     let v = identity::status(&c.client, &c.auth).await?;

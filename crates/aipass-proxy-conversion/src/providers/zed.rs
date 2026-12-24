@@ -31,6 +31,32 @@ pub fn request(wire: &str, model: &str, mut req: Value) -> Result<Value, String>
             for key in ["session_id", "sessionId", "stream"] {
                 o.remove(key);
             }
+            if let Some(tools) = req.get_mut("tools").and_then(Value::as_array_mut) {
+                for tool in tools {
+                    for decls_key in ["functionDeclarations", "function_declarations"] {
+                        if let Some(decls) = tool.get_mut(decls_key).and_then(Value::as_array_mut) {
+                            for decl in decls {
+                                for schema_key in [
+                                    "parameters",
+                                    "parametersJsonSchema",
+                                    "parameters_json_schema",
+                                ] {
+                                    if let Some(schema) =
+                                        decl.get_mut(schema_key).filter(|s| s.is_object())
+                                    {
+                                        crate::schema_refs::break_required_ref_cycles(schema);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for schema_key in ["parameters", "input_schema"] {
+                        if let Some(schema) = tool.get_mut(schema_key).filter(|s| s.is_object()) {
+                            crate::schema_refs::break_required_ref_cycles(schema);
+                        }
+                    }
+                }
+            }
             req["model"] = json!(format!("models/{model}"));
             "google"
         }
@@ -260,5 +286,33 @@ mod tests {
         s.push(b"{\"event\":{\"type\":\"response.completed\"}}\n{\"status\":\"stream_ended\"}\n")
             .unwrap();
         s.finish().unwrap();
+    }
+    #[test]
+    fn gemini_request_breaks_required_ref_cycles_in_tool_schemas() {
+        let req = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{
+                "functionDeclarations": [{
+                    "name": "node_tree",
+                    "parameters": {
+                        "$defs": {
+                            "Node": {
+                                "type": "object",
+                                "properties": {
+                                    "child": {"$ref": "#/$defs/Node"}
+                                },
+                                "required": ["child"]
+                            }
+                        },
+                        "$ref": "#/$defs/Node"
+                    }
+                }]
+            }]
+        });
+        let out = request("gemini", "gemini-3.5-flash", req).unwrap();
+        assert_eq!(out["provider"], "google");
+        assert_eq!(out["provider_request"]["model"], "models/gemini-3.5-flash");
+        let schema = &out["provider_request"]["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert!(schema.is_object());
     }
 }

@@ -193,3 +193,97 @@ fn retained_session_rejects_cancelled_exec_and_counts_refused_calls_in_batch() {
     let cancelled = bytes(5, &bytes(1, &uint(1, 2)));
     assert!(decoder.push(&frame(0, &cancelled)).is_err());
 }
+
+#[test]
+fn free_plan_model_unavailable_maps_to_403_while_quotas_stay_429() {
+    assert_eq!(
+        failure(
+            200,
+            &json!({"error":{"code":"resource_exhausted","message":"Model unavailable on Free: enable normal mode"}})
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        failure(
+            200,
+            &json!({"error":{"code":"resource_exhausted","message":"monthly usage limit reached"}})
+        )
+        .0,
+        429
+    );
+}
+
+#[test]
+fn retained_resume_encodes_images_folds_reminders_and_lifted_images_and_matches_schema_defaults() {
+    let mut decoder = CursorStream::new_retained("m", "first", request(&chat(), "m", "s").unwrap());
+    let call = bytes(
+        2,
+        &[
+            uint(1, 11),
+            string(15, "exec-11"),
+            bytes(11, &[string(5, "search"), string(3, "orig")].concat()),
+        ]
+        .concat(),
+    );
+    let declared = bytes(1, &bytes(27, &uint(1, 1)));
+    decoder.push(&frame(0, &[call, declared].concat())).unwrap();
+    let cid = decoder.pending()[0].id.clone();
+
+    let tail = vec![
+        json!({
+            "role": "tool",
+            "tool_call_id": cid,
+            "content": "Screenshot\n\n[The tool returned an image; it follows in the next message.]"
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": format!("[From the result of search (tool call {cid}):]")},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}},
+                {"type": "text", "text": "<system-reminder>\ncheck permissions\n</system-reminder>"}
+            ]
+        }),
+    ];
+    assert_eq!(continuation_call_ids(&tail), vec![cid.as_str()]);
+    let frames = decoder.resume(&tail, "second").unwrap();
+    assert_eq!(frames.len(), 2);
+    let payload = &frames[0][5..];
+    let outer = fields(payload).unwrap();
+    let exec_msg = fields(field_bytes(&outer, 2).unwrap()).unwrap();
+    // Field 39 (local_execution_time_ms) is encoded as varint:
+    assert!(exec_msg.iter().any(|(n, _)| *n == 39));
+    let mcp = fields(field_bytes(&exec_msg, 11).unwrap()).unwrap();
+    let success = fields(field_bytes(&mcp, 1).unwrap()).unwrap();
+    let items: Vec<_> = success
+        .iter()
+        .filter_map(|(n, f)| match (*n, f) {
+            (1, Field::Bytes(b)) => Some(*b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items.len(), 3);
+    let img_item = fields(items[1]).unwrap();
+    let img_inner = fields(field_bytes(&img_item, 2).unwrap()).unwrap();
+    assert_eq!(field_bytes(&img_inner, 1), Some(b"x".as_slice()));
+    assert_eq!(field_text(&img_inner, 2), "image/png");
+
+    // Schema default tolerance:
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "file_path": {"type": "string"},
+            "replace_all": {"type": "boolean", "default": false}
+        }
+    });
+    assert!(arguments_match(
+        &json!({"file_path": "a.rs", "replace_all": false}),
+        &json!({"file_path": "a.rs"}),
+        Some(&schema)
+    ));
+    assert!(!arguments_match(
+        &json!({"file_path": "a.rs", "replace_all": true}),
+        &json!({"file_path": "a.rs"}),
+        Some(&schema)
+    ));
+}

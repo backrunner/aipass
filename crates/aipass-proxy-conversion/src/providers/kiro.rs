@@ -63,6 +63,7 @@ pub fn build_request(
         0
     };
     let mut entries: Vec<Value> = vec![];
+    let mut entry_tool_images: Vec<Vec<(String, String, usize)>> = vec![];
     for m in req["messages"]
         .as_array()
         .ok_or("Kiro messages must be an array")?
@@ -103,10 +104,11 @@ pub fn build_request(
                     .extend(a["toolUses"].as_array().unwrap().clone());
             } else {
                 entries.push(json!({"assistantResponseMessage":a}));
+                entry_tool_images.push(vec![]);
             }
             continue;
         }
-        let (mut images, mut results) = (vec![], vec![]);
+        let (mut images, mut results, mut tool_imgs) = (vec![], vec![], vec![]);
         for p in parts {
             match p["type"].as_str() {
                 Some("text") => texts.push(p["text"].as_str().unwrap_or("").to_owned()),
@@ -133,7 +135,28 @@ pub fn build_request(
                     if output.chars().count() > 250000 {
                         return Err("Kiro tool result exceeds the provider limit".into());
                     }
-                    results.push(json!({"toolUseId":id(&p["tool_use_id"]),"status":if p["is_error"]==true{"error"}else{"success"},"content":[{"text":if output.is_empty(){"(no output)"}else{&output}}]}));
+                    let mut attached = 0usize;
+                    for item in p["content"].as_array().into_iter().flatten() {
+                        if item["type"] == "image"
+                            && item["source"]["type"] == "base64"
+                            && !item["source"]["data"].as_str().unwrap_or("").is_empty()
+                        {
+                            let mime = item["source"]["media_type"]
+                                .as_str()
+                                .unwrap_or("image/png")
+                                .trim_start_matches("image/");
+                            images.push(json!({
+                                "format": if mime == "jpg" { "jpeg" } else { mime },
+                                "source": {"bytes": item["source"]["data"]}
+                            }));
+                            attached += 1;
+                        }
+                    }
+                    let tid = id(&p["tool_use_id"]);
+                    if attached > 0 {
+                        tool_imgs.push((tid.clone(), output.clone(), attached));
+                    }
+                    results.push(json!({"toolUseId":tid,"status":if p["is_error"]==true{"error"}else{"success"},"content":[{"text":if output.is_empty(){"(no output)"}else{&output}}]}));
                 }
                 _ => return Err("unsupported Kiro user block".into()),
             }
@@ -149,8 +172,12 @@ pub fn build_request(
                 .as_array_mut()
                 .unwrap()
                 .extend(results);
+            if let Some(last_imgs) = entry_tool_images.last_mut() {
+                last_imgs.extend(tool_imgs);
+            }
         } else {
             entries.push(json!({"userInputMessage":u}));
+            entry_tool_images.push(tool_imgs);
         }
     }
     if entries
@@ -158,12 +185,14 @@ pub fn build_request(
         .is_some_and(|e| e.get("assistantResponseMessage").is_some())
     {
         entries.insert(0,json!({"userInputMessage":{"content":"Please proceed with the task.","modelId":model,"origin":"KIRO_CLI","images":[],"userInputMessageContext":{"toolResults":[]}}}));
+        entry_tool_images.insert(0, vec![]);
     }
     if entries
         .last()
         .is_none_or(|e| e.get("userInputMessage").is_none())
     {
         entries.push(json!({"userInputMessage":{"content":"","modelId":model,"origin":"KIRO_CLI","images":[],"userInputMessageContext":{"toolResults":[]}}}));
+        entry_tool_images.push(vec![]);
     }
     for i in 0..entries.len() {
         let calls = if i > 0 {
@@ -209,8 +238,35 @@ pub fn build_request(
     });
     for (i, e) in entries.iter_mut().enumerate() {
         if let Some(u) = e.get_mut("userInputMessage") {
-            if latest != Some(i) || u["images"].as_array().is_none_or(|a| a.is_empty()) {
+            let kept_here =
+                latest == Some(i) && u["images"].as_array().is_some_and(|a| !a.is_empty());
+            if !kept_here {
                 u.as_object_mut().unwrap().remove("images");
+            }
+            if let Some(results) = u
+                .pointer_mut("/userInputMessageContext/toolResults")
+                .and_then(Value::as_array_mut)
+            {
+                for (tid, base_text, count) in &entry_tool_images[i] {
+                    if let Some(r) = results.iter_mut().find(|r| r["toolUseId"] == *tid) {
+                        let note = match (kept_here, *count) {
+                            (true, 1) => {
+                                "(this tool returned an image, attached to this message)".to_owned()
+                            }
+                            (true, n) => {
+                                format!("(this tool returned {n} images, attached to this message)")
+                            }
+                            (false, 1) => "(this tool returned an image, no longer attached; call the tool again to see it)".to_owned(),
+                            (false, n) => format!("(this tool returned {n} images, no longer attached; call the tool again to see them)"),
+                        };
+                        let annotated = if base_text.is_empty() {
+                            note
+                        } else {
+                            format!("{base_text}\n\n{note}")
+                        };
+                        r["content"] = json!([{"text": annotated}]);
+                    }
+                }
             }
         }
         if let Some(a) = e.get_mut("assistantResponseMessage") {
@@ -408,6 +464,18 @@ fn event(kind: &str, mut v: Value) -> Vec<u8> {
     v["type"] = json!(kind);
     format!("event: {kind}\ndata: {v}\n\n").into_bytes()
 }
+const RESTRICTED_NOTICE_PREFIX: &str = "Your access to this model is restricted";
+
+fn is_restricted_candidate(buf: &str) -> bool {
+    if buf.chars().count() > 400 {
+        return false;
+    }
+    let trimmed = buf.trim_start();
+    trimmed.is_empty()
+        || RESTRICTED_NOTICE_PREFIX.starts_with(trimmed)
+        || trimmed.starts_with(RESTRICTED_NOTICE_PREFIX)
+}
+
 pub struct KiroStream {
     status: Option<u16>,
     frames: AwsFrames,
@@ -424,6 +492,7 @@ pub struct KiroStream {
     metadata: bool,
     usage: Value,
     stop: String,
+    restricted_hold: Option<String>,
 }
 impl KiroStream {
     pub fn new(model: &str, id: &str, budget: u64, _context_window: u64) -> Self {
@@ -443,7 +512,38 @@ impl KiroStream {
             metadata: false,
             usage: json!({"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}),
             stop: String::new(),
+            restricted_hold: Some(String::new()),
         }
+    }
+    fn flush_restricted(&mut self, out: &mut Vec<Vec<u8>>) -> Result<(), String> {
+        if let Some(held) = self.restricted_hold.take() {
+            if !held.is_empty() {
+                self.text(false, &held, out)?;
+            }
+        }
+        Ok(())
+    }
+    fn feed_assistant_text(
+        &mut self,
+        thinking: bool,
+        piece: &str,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), String> {
+        if piece.is_empty() {
+            return Ok(());
+        }
+        if thinking {
+            self.flush_restricted(out)?;
+            return self.text(true, piece, out);
+        }
+        if let Some(buf) = &mut self.restricted_hold {
+            buf.push_str(piece);
+            if !is_restricted_candidate(buf) {
+                self.flush_restricted(out)?;
+            }
+            return Ok(());
+        }
+        self.text(false, piece, out)
     }
     fn close(&mut self, out: &mut Vec<Vec<u8>>) -> Result<(), String> {
         if self.open == "tool" && !self.tool_args.is_empty() {
@@ -522,13 +622,14 @@ impl KiroStream {
                     let text = v["content"].as_str().unwrap_or("");
                     if self.budget > 0 {
                         for (thinking, text) in self.thinking.feed(text) {
-                            self.text(thinking, &text, &mut out)?;
+                            self.feed_assistant_text(thinking, &text, &mut out)?;
                         }
                     } else {
-                        self.text(false, text, &mut out)?;
+                        self.feed_assistant_text(false, text, &mut out)?;
                     }
                 }
                 "reasoningContentEvent" => {
+                    self.flush_restricted(&mut out)?;
                     if let Some(t) = v["text"].as_str() {
                         self.text(true, t, &mut out)?;
                     } else if let Some(sig) = v["signature"].as_str() {
@@ -539,6 +640,7 @@ impl KiroStream {
                     }
                 }
                 "toolUseEvent" => {
+                    self.flush_restricted(&mut out)?;
                     let id = v["toolUseId"].as_str().unwrap_or("");
                     if !id.is_empty() && id != self.tool_id {
                         self.tool_id = id.into();
@@ -602,13 +704,29 @@ impl KiroStream {
         Ok(out)
     }
     pub fn finish(&mut self) -> Result<Vec<Vec<u8>>, String> {
-        if !self.frames.buffer.is_empty() || (!self.metadata && !self.begun) {
+        let held_any = self.restricted_hold.as_ref().is_some_and(|s| !s.is_empty());
+        if !self.frames.buffer.is_empty() || (!self.metadata && !self.begun && !held_any) {
             return Err("Kiro reply ended before a complete AWS event".into());
         }
         if self.thinking.state == 1 {
             return Err("Kiro thinking block ended before its closing tag".into());
         }
+        if self.stop.eq_ignore_ascii_case("content_filtered")
+            && self
+                .restricted_hold
+                .as_ref()
+                .is_some_and(|b| b.trim_start().starts_with(RESTRICTED_NOTICE_PREFIX))
+        {
+            let notice = self.restricted_hold.take().unwrap_or_default();
+            self.status = Some(404);
+            return Err(format!(
+                "Kiro model {} is not available for this account: {}",
+                self.model,
+                notice.trim()
+            ));
+        }
         let mut out = vec![];
+        self.flush_restricted(&mut out)?;
         if !self.begun {
             self.begin("text", json!({"type":"text","text":""}), &mut out)?;
         }
@@ -639,7 +757,7 @@ impl KiroStream {
 
 impl super::ProviderStream for KiroStream {
     fn has_output(&self) -> bool {
-        self.begun || self.metadata || !self.thinking.buffer.is_empty()
+        self.begun || !self.thinking.buffer.is_empty()
     }
     fn push(&mut self, b: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         KiroStream::push(self, b)
@@ -785,5 +903,76 @@ mod tests {
             .push(&[0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
             .is_err());
         assert!(s.finish().is_err());
+    }
+    #[test]
+    fn tool_result_images_lift_to_user_message_and_annotate_tool_result() {
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": "check screen"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "shot", "input": {}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "eA=="}},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpg", "data": "eQ=="}}
+                    ]
+                }]}
+            ],
+            "tools": [{"name": "shot", "input_schema": {"type": "object"}}]
+        });
+        let (out, _) = build_request(&req, "claude-sonnet-4.5", "", "s").unwrap();
+        let u = &out["conversationState"]["currentMessage"]["userInputMessage"];
+        assert_eq!(u["images"].as_array().unwrap().len(), 2);
+        assert_eq!(u["images"][1]["format"], "jpeg");
+        assert_eq!(
+            u["userInputMessageContext"]["toolResults"][0]["content"][0]["text"],
+            "(this tool returned 2 images, attached to this message)"
+        );
+    }
+    #[test]
+    fn restricted_model_notice_fails_with_404_before_output_while_normal_text_flushes() {
+        use super::super::ProviderStream;
+        let mut s = KiroStream::new("claude-opus-5.6", "id", 0, 0);
+        assert!(s
+            .push(&aws_event(
+                "assistantResponseEvent",
+                json!({"content": "Your acc"})
+            ))
+            .unwrap()
+            .is_empty());
+        assert!(!s.has_output());
+        assert!(s
+            .push(&aws_event(
+                "assistantResponseEvent",
+                json!({"content": "ess to this model is restricted for your plan."})
+            ))
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .push(&aws_event(
+                "metadataEvent",
+                json!({"stopReason": "CONTENT_FILTERED"})
+            ))
+            .unwrap()
+            .is_empty());
+        assert!(!s.has_output());
+        assert!(s.finish().is_err());
+        assert!(!s.has_output());
+        assert_eq!(s.failure_status(), Some(404));
+
+        let mut ok = KiroStream::new("claude-opus-5.6", "id", 0, 0);
+        ok.push(&aws_event(
+            "assistantResponseEvent",
+            json!({"content": "Your access to this model is restricted."}),
+        ))
+        .unwrap();
+        ok.push(&aws_event(
+            "metadataEvent",
+            json!({"stopReason": "END_TURN"}),
+        ))
+        .unwrap();
+        let rendered = String::from_utf8(ok.finish().unwrap().concat()).unwrap();
+        assert!(rendered.contains("Your access to this model is restricted."));
     }
 }

@@ -52,6 +52,8 @@ pub(crate) mod native_import;
 mod qoder;
 mod renewal;
 #[cfg(test)]
+mod review_2026_12_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 mod workbuddy;
 mod zcode;
@@ -523,7 +525,9 @@ impl Context {
                 .await;
         }
         self.fresh().await?;
-        self.check_revoked()?;
+        if initial["op"] != "refresh" {
+            self.check_revoked()?;
+        }
         if initial["op"] == "reset" {
             if self.provider != "codex" {
                 return Err("Reset credits require Codex".into());
@@ -558,7 +562,7 @@ impl Context {
                 "cursor" => cursor::usage(self).await?,
                 _ => return Err("unknown subscription provider".into()),
             };
-            return self.emit(json!({"type":"result","value":usage})).await;
+            return self.finish_refresh_usage(usage).await;
         }
         if initial["op"] != "request" {
             return Err("unknown subscription operation".into());
@@ -602,6 +606,14 @@ impl Context {
             "cursor" => cursor::generate(self, &model, body).await,
             _ => Err("unknown subscription provider".into()),
         }
+    }
+    pub(super) async fn finish_refresh_usage(&mut self, usage: Value) -> Result<()> {
+        if usage["quotaUnavailable"] == true {
+            self.check_revoked()?;
+        } else if usage["error"].is_null() {
+            let _ = self.served().await;
+        }
+        self.emit(json!({"type":"result","value":usage})).await
     }
     async fn headers(&self, status: u16, headers: Value) -> Result<()> {
         self.emit(json!({"type":"headers","value":{"status":status,"headers":headers}}))

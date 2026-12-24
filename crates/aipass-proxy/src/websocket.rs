@@ -346,7 +346,7 @@ pub(super) async fn handle_request(
         format!("WebSocket upstream handshake failed ({last_status})"),
     );
     // Keep HTTP rejection visible so SDKs can apply their own WS fallback.
-    if last_status == StatusCode::TOO_MANY_REQUESTS {
+    if !denied {
         if let Some(wait) = rate_limit::all_limited(&state, &route.targets) {
             return rate_limit::limited_response(wait);
         }
@@ -762,11 +762,13 @@ impl SessionUsage {
             if let Some(model) = value.pointer("/response/model").and_then(|v| v.as_str()) {
                 request.model = Some(model.to_owned());
             }
+            let retry_delay = rate_limit::carried_retry_after(value);
+            let overloaded_wait = retry_delay.is_some() && rejection::overloaded(value);
             let status = if matches!(kind, "response.completed" | "response.incomplete") {
                 StatusCode::OK
             } else if kind == "response.cancelled" {
                 StatusCode::BAD_REQUEST
-            } else if rejection::rate_limited(value) {
+            } else if rejection::rate_limited(value) || overloaded_wait {
                 StatusCode::TOO_MANY_REQUESTS
             } else {
                 StatusCode::BAD_GATEWAY
@@ -781,6 +783,7 @@ impl SessionUsage {
                 status,
                 Some(status.is_success()),
                 false,
+                retry_delay,
             );
         } else if kind == "error" {
             let lane = value["stream_id"].as_str().unwrap_or_default();
@@ -800,20 +803,29 @@ impl SessionUsage {
             let Some(request) = request else {
                 return;
             };
+            let retry_delay = rate_limit::carried_retry_after(value);
+            let overloaded_wait = retry_delay.is_some() && rejection::overloaded(value);
             let status = value["status"]
                 .as_u64()
                 .and_then(|v| u16::try_from(v).ok())
                 .and_then(|v| StatusCode::from_u16(v).ok())
                 .filter(|status| status.is_client_error() || status.is_server_error())
                 .unwrap_or_else(|| {
-                    if rejection::rate_limited(value) {
+                    if rejection::rate_limited(value) || overloaded_wait {
                         StatusCode::TOO_MANY_REQUESTS
                     } else {
                         StatusCode::BAD_GATEWAY
                     }
                 });
             self.advance_lane(&request.stream_id);
-            self.finish(request, TokenUsage::default(), status, Some(false), false);
+            self.finish(
+                request,
+                TokenUsage::default(),
+                status,
+                Some(false),
+                false,
+                retry_delay,
+            );
         }
     }
 
@@ -824,11 +836,17 @@ impl SessionUsage {
         status: StatusCode,
         outcome: Option<bool>,
         transport_failure: bool,
+        retry_delay: Option<Duration>,
     ) {
         request
             .trace
             .log(&self.state.usage, request.request_id, "websocket_upstream");
         let success = status.is_success();
+        let copilot_402 = status == StatusCode::PAYMENT_REQUIRED
+            && matches!(
+                self.target.upstream_kind,
+                UpstreamKind::Copilot | UpstreamKind::CopilotCli
+            );
         if success {
             complete_target_success(
                 &self.state,
@@ -838,8 +856,15 @@ impl SessionUsage {
                 request.started,
                 request.response_id.as_deref(),
             );
-        } else if outcome == Some(false) && status == StatusCode::TOO_MANY_REQUESTS {
-            mark_rate_limited(&self.state, &self.target, None, &self.retry);
+        } else if outcome == Some(false) && copilot_402 {
+            let cooldown = retry_delay
+                .unwrap_or_else(|| rate_limit::copilot_quota_cooldown(&self.target, &self.retry));
+            mark_rate_limited(&self.state, &self.target, Some(cooldown), &self.retry);
+        } else if outcome == Some(false)
+            && (status == StatusCode::TOO_MANY_REQUESTS
+                || (status.as_u16() == 529 && retry_delay.is_some()))
+        {
+            mark_rate_limited(&self.state, &self.target, retry_delay, &self.retry);
         } else if !transport_failure && outcome == Some(false) && status_affects_circuit(status) {
             mark_failure(&self.state, self.target.config.id, &self.retry);
         }
@@ -912,6 +937,7 @@ impl SessionUsage {
                 StatusCode::BAD_GATEWAY,
                 upstream_failed.then_some(false),
                 true,
+                None,
             );
         }
     }

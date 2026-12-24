@@ -119,14 +119,15 @@ pub(super) fn validate(
         }
         if content.is_array() {
             parts(content, from, to)?;
-            // These paths extract text, so accepting images here would lose
-            // them even though user/tool image blocks are representable.
+            // These paths extract text, so accepting images or files here would
+            // lose them even though user/tool media blocks are representable.
             if (matches!(role, "system" | "developer") || from == CC && role == "assistant")
-                && content
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|p| matches!(p["type"].as_str(), Some("image_url" | "input_image")))
+                && content.as_array().unwrap().iter().any(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some("image_url" | "input_image" | "file" | "input_file")
+                    )
+                })
             {
                 return incompatible("image in a text-only history role");
             }
@@ -178,10 +179,10 @@ fn parts(value: &Value, from: ProxyProtocol, to: ProxyProtocol) -> Result<(), Co
                 kind,
                 "text" | "image" | "tool_use" | "tool_result" | "thinking"
             ),
-            CC => matches!(kind, "text" | "image_url" | "thinking"),
+            CC => matches!(kind, "text" | "image_url" | "file" | "thinking"),
             RS => matches!(
                 kind,
-                "input_text" | "output_text" | "input_image" | "refusal"
+                "input_text" | "output_text" | "input_image" | "input_file" | "refusal"
             ),
         };
         if !allowed {
@@ -192,9 +193,12 @@ fn parts(value: &Value, from: ProxyProtocol, to: ProxyProtocol) -> Result<(), Co
         }
         if (kind == "image" && am_image_url(part).is_none())
             || (kind == "image_url" && !part["image_url"]["url"].is_string())
-            || (kind == "input_image" && !part["image_url"].is_string())
+            || (kind == "input_image" && rs_input_image_url(part).is_none())
         {
             return Err(unsupported(from, to, "image source"));
+        }
+        if matches!(kind, "file" | "input_file") && inline_file_to_am_block(part).is_none() {
+            return Err(unsupported(from, to, "file source"));
         }
     }
     Ok(())
@@ -274,4 +278,76 @@ fn tool_choice(
         }
     }
     Ok(())
+}
+
+pub(super) fn rs_input_image_url(part: &Value) -> Option<&str> {
+    part.get("image_url")
+        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn inline_file_to_am_block(part: &Value) -> Option<Value> {
+    let container = part.get("file").filter(|v| v.is_object()).unwrap_or(part);
+    let raw = container
+        .get("file_data")
+        .or_else(|| container.get("data"))
+        .or_else(|| container.get("url"))
+        .and_then(Value::as_str)?;
+    let rest = raw.trim().strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(";base64,")?;
+    let mime = meta.split(';').next()?.trim();
+    if mime.is_empty() || data.is_empty() {
+        return None;
+    }
+    let lower = mime.to_ascii_lowercase();
+    if lower.starts_with("image/") {
+        Some(json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": lower, "data": data}
+        }))
+    } else if lower == "application/pdf" {
+        Some(json!({
+            "type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": data}
+        }))
+    } else {
+        None
+    }
+}
+
+pub(super) fn apply_openai_thinking(
+    src: &Map<String, Value>,
+    out: &mut Map<String, Value>,
+    max_tokens: u64,
+) {
+    let Some(effort) = src
+        .get("reasoning_effort")
+        .or_else(|| src.get("reasoning").and_then(|r| r.get("effort")))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let model = src.get("model").and_then(Value::as_str).unwrap_or("");
+    if effort == "none" || effort == "disabled" {
+        out.insert("thinking".into(), json!({"type": "disabled"}));
+    } else if crate::reasoning::is_claude_budget_only_model(model) {
+        let budget = crate::reasoning::clamp_thinking_budget(
+            crate::reasoning::effort_budget(effort),
+            max_tokens,
+        );
+        out.insert(
+            "thinking".into(),
+            json!({"type": "enabled", "budget_tokens": budget}),
+        );
+    } else {
+        let mapped = if crate::reasoning::is_claude_4_6_model(model)
+            && (effort.eq_ignore_ascii_case("xhigh") || effort.eq_ignore_ascii_case("ultra"))
+        {
+            "max"
+        } else {
+            effort
+        };
+        out.insert("thinking".into(), json!({"type": "adaptive"}));
+        out.insert("output_config".into(), json!({"effort": mapped}));
+    }
 }

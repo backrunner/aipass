@@ -1,5 +1,10 @@
 //! Antigravity Google authorization and account-scoped Code Assist requests.
 use super::*;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
 const CLIENT: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 // Installed application OAuth credentials are public client identifiers.
 const CLIENT_KEY: &str = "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";
@@ -118,7 +123,37 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     }
     Ok(())
 }
-async fn catalog(c: &Context) -> Result<Value> {
+const CATALOG_TTL: Duration = Duration::from_secs(15);
+type CatalogKey = (String, String, String, String);
+
+fn catalog_cache() -> &'static Mutex<HashMap<CatalogKey, (Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<CatalogKey, (Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn catalog_key(c: &Context) -> CatalogKey {
+    (
+        c.session.clone(),
+        s(&c.auth, "accountId").to_owned(),
+        s(&c.auth["metadata"], "project").to_owned(),
+        s(&c.auth["metadata"], "tier").to_owned(),
+    )
+}
+
+fn clear_cached_catalog(key: &CatalogKey) {
+    if let Ok(mut map) = catalog_cache().lock() {
+        map.remove(key);
+    }
+}
+
+async fn catalog_at(c: &Context, base: &str) -> Result<Value> {
+    let key = catalog_key(c);
+    if let Ok(mut map) = catalog_cache().lock() {
+        map.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
+        if let Some((_, cached)) = map.get(&key) {
+            return Ok(cached.clone());
+        }
+    }
     let mut body = json!({"project":c.auth["metadata"]["project"]});
     if let Some(tier) = c.auth["metadata"]["tier"]
         .as_str()
@@ -126,11 +161,33 @@ async fn catalog(c: &Context) -> Result<Value> {
     {
         body["entitlement"] = json!({"userTier":tier});
     }
-    json_request(signed(c, c.client.post(format!("{BASE}:fetchAvailableModels")))?.json(&body))
-        .await
+    let fetched =
+        json_request(signed(c, c.client.post(format!("{base}:fetchAvailableModels")))?.json(&body))
+            .await;
+    match fetched {
+        Ok(value) => {
+            if let Ok(mut map) = catalog_cache().lock() {
+                map.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
+                if map.len() < 256 {
+                    map.insert(key, (Instant::now(), value.clone()));
+                }
+            }
+            Ok(value)
+        }
+        Err(err) => {
+            clear_cached_catalog(&key);
+            Err(err)
+        }
+    }
+}
+
+async fn catalog(c: &Context) -> Result<Value> {
+    catalog_at(c, BASE).await
 }
 pub(super) async fn models(c: &Context) -> Result<Value> {
-    parse_models(&catalog(c).await?)
+    let key = catalog_key(c);
+    let v = catalog(c).await?;
+    parse_models(&v).inspect_err(|_| clear_cached_catalog(&key))
 }
 fn parse_models(v: &Value) -> Result<Value> {
     let rows = v["models"]
@@ -158,7 +215,11 @@ fn parse_models(v: &Value) -> Result<Value> {
     Ok(out)
 }
 pub(super) async fn usage(c: &Context) -> Result<Value> {
+    let key = catalog_key(c);
     let v = catalog(c).await?;
+    parse_usage(&v, c).inspect_err(|_| clear_cached_catalog(&key))
+}
+fn parse_usage(v: &Value, c: &Context) -> Result<Value> {
     let mut windows = vec![];
     for (id, row) in v["models"]
         .as_object()
@@ -234,5 +295,36 @@ mod tests {
         let models=parse_models(&json!({"models":{"gemini":{"displayName":"Gemini","supportsImages":true},"tab_internal":{},"disabled":{"disabled":true}}})).unwrap();
         assert_eq!(models.as_object().unwrap().len(), 1);
         assert_eq!(models["gemini"]["wire"], "gemini");
+    }
+    #[tokio::test]
+    async fn refresh_turn_reuses_single_fetch_available_models_post() {
+        let payload = json!({
+            "models": {
+                "gemini-3-pro": {
+                    "displayName": "Gemini 3 Pro",
+                    "supportsImages": true,
+                    "maxTokens": 1048576,
+                    "maxOutputTokens": 65536,
+                    "quotaInfo": {
+                        "remainingFraction": 0.75,
+                        "resetTime": "2026-12-25T00:00:00Z"
+                    }
+                }
+            }
+        });
+        // https_fixture accepts exactly 1 TCP connection and exits, proving a second POST is never issued.
+        let (client, url, server) = super::super::tests::https_fixture(payload).await;
+        let base = format!("{url}/v1internal");
+        let (mut c, _, _) = super::super::tests::context(client);
+        c.provider = "antigravity".into();
+        c.session = format!("refresh-turn-{}", hex_id());
+        c.auth = json!({"type":"oauth","access":"tok","accountId":"acct-1","metadata":{"project":"proj-1","plan":"Pro"}});
+        let first = catalog_at(&c, &base).await.unwrap();
+        c.models = parse_models(&first).unwrap();
+        let second = catalog_at(&c, &base).await.unwrap();
+        let usage = parse_usage(&second, &c).unwrap();
+        assert_eq!(usage["windows"][0]["used"], 25.0);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /v1internal:fetchAvailableModels "));
     }
 }

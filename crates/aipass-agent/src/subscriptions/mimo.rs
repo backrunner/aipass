@@ -100,11 +100,8 @@ async fn session(c: &Context, creds: &Value, root: &str) -> Result<(Value, Value
             continue;
         }
         let status = response.status();
-        let me: Value = serde_json::from_slice(&read_bytes(response, LIMIT).await?)
-            .map_err(|_| "Xiaomi session expired; reconnect the account")?;
-        if !status.is_success() || me["code"] != 0 {
-            return Err("Xiaomi did not accept the MiMo session or account region".into());
-        }
+        let bytes = read_bytes(response, LIMIT).await?;
+        let me = parse_session_response(status, &bytes)?;
         let mut cookies = json!({});
         let target = url::Url::parse(&format!("{root}/route/chat/completions")).unwrap();
         if let Some(header) = jar.cookies(&target) {
@@ -247,19 +244,130 @@ fn server_time(v: &Value) -> Value {
         .map(Value::String)
         .unwrap_or(Value::Null)
 }
+fn parse_session_response(status: reqwest::StatusCode, bytes: &[u8]) -> Result<Value> {
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(format!(
+            "MiMo session unavailable (HTTP {})",
+            status.as_u16()
+        ));
+    }
+    let me: Value = serde_json::from_slice(bytes).map_err(|_| {
+        if status.is_success()
+            || status == reqwest::StatusCode::UNAUTHORIZED
+            || status == reqwest::StatusCode::FORBIDDEN
+        {
+            "Xiaomi session expired; reconnect the account".to_owned()
+        } else {
+            format!("MiMo session request returned HTTP {}", status.as_u16())
+        }
+    })?;
+    if !status.is_success() || me["code"] != 0 {
+        return Err("Xiaomi did not accept the MiMo session or account region".into());
+    }
+    Ok(me)
+}
+
+enum UsageFetchError {
+    SessionExpired,
+    Other(String),
+}
+
+fn is_xiaomi_login_redirect_or_html(
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> bool {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    if status.is_redirection() {
+        return location
+            .is_none_or(|loc| loc.contains("account.xiaomi.com") || loc.contains("serviceLogin"));
+    }
+    let text = std::str::from_utf8(body).unwrap_or("");
+    if text.contains("account.xiaomi.com") {
+        return true;
+    }
+    status.is_success()
+        && (content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+            || text.trim_start().starts_with("<!DOCTYPE")
+            || text.trim_start().starts_with("<html"))
+}
+
+async fn usage_json(c: &Context, url: String) -> std::result::Result<Value, UsageFetchError> {
+    let req = signed(c, c.client.get(url).timeout(Duration::from_secs(30)))
+        .map_err(UsageFetchError::Other)?;
+    let response = send(req).await.map_err(UsageFetchError::Other)?;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = read_bytes(response, LIMIT)
+        .await
+        .map_err(UsageFetchError::Other)?;
+    if is_xiaomi_login_redirect_or_html(
+        status,
+        location.as_deref(),
+        content_type.as_deref(),
+        &bytes,
+    ) {
+        return Err(UsageFetchError::SessionExpired);
+    }
+    if !status.is_success() {
+        return Err(UsageFetchError::Other(format!(
+            "subscription API returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| UsageFetchError::Other("provider returned invalid JSON".into()))?;
+    if value.get("code").and_then(Value::as_i64) == Some(401) {
+        return Err(UsageFetchError::SessionExpired);
+    }
+    Ok(value)
+}
+
 pub(super) async fn usage(c: &mut Context) -> Result<Value> {
     let cr = creds(c)?;
     let root = base(s(&cr, "region"));
-    let plan = json_request(signed(
-        c,
-        c.client
-            .get(format!("{root}/user/xiaomi/subscription/self")),
-    )?)
-    .await?;
-    // Propagate a failed allowance read so the shared refresh path retains the
-    // previous snapshot as stale instead of replacing it with plan-only data.
-    let usage = json_request(signed(c, c.client.get(format!("{root}/user/usage")))?).await?;
-    parse_usage(&plan, &usage)
+    for attempt in 0..2 {
+        let plan = match usage_json(c, format!("{root}/user/xiaomi/subscription/self")).await {
+            Ok(v) => v,
+            Err(UsageFetchError::SessionExpired) if attempt == 0 => {
+                c.auth["expires"] = json!(0);
+                fresh(c).await?;
+                continue;
+            }
+            Err(UsageFetchError::SessionExpired) => {
+                return Err("Xiaomi session expired; reconnect the account".into())
+            }
+            Err(UsageFetchError::Other(e)) => return Err(e),
+        };
+        // Propagate a failed allowance read so the shared refresh path retains the
+        // previous snapshot as stale instead of replacing it with plan-only data.
+        let usage = match usage_json(c, format!("{root}/user/usage")).await {
+            Ok(v) => v,
+            Err(UsageFetchError::SessionExpired) if attempt == 0 => {
+                c.auth["expires"] = json!(0);
+                fresh(c).await?;
+                continue;
+            }
+            Err(UsageFetchError::SessionExpired) => {
+                return Err("Xiaomi session expired; reconnect the account".into())
+            }
+            Err(UsageFetchError::Other(e)) => return Err(e),
+        };
+        return parse_usage(&plan, &usage);
+    }
+    Err("Xiaomi session expired; reconnect the account".into())
 }
 fn parse_usage(plan: &Value, usage: &Value) -> Result<Value> {
     let data = |v: &Value| {
@@ -353,5 +461,42 @@ mod usage_tests {
         .unwrap();
         assert_eq!(out["plan"], "Free");
         assert!(out["windows"].is_null());
+    }
+
+    #[test]
+    fn non_json_5xx_is_not_reported_as_expired_session_and_xiaomi_redirects_trigger_refresh() {
+        let err = parse_session_response(
+            reqwest::StatusCode::BAD_GATEWAY,
+            b"<html>502 Bad Gateway</html>",
+        )
+        .unwrap_err();
+        assert!(err.contains("HTTP 502"));
+        assert!(!err.contains("session expired"));
+
+        let expired = parse_session_response(
+            reqwest::StatusCode::OK,
+            b"<html>account.xiaomi.com login</html>",
+        )
+        .unwrap_err();
+        assert!(expired.contains("session expired"));
+
+        assert!(is_xiaomi_login_redirect_or_html(
+            reqwest::StatusCode::FOUND,
+            Some("https://account.xiaomi.com/pass/serviceLogin?sid=mimosgp"),
+            None,
+            b"",
+        ));
+        assert!(is_xiaomi_login_redirect_or_html(
+            reqwest::StatusCode::OK,
+            None,
+            Some("text/html; charset=utf-8"),
+            b"<!DOCTYPE html><html>account.xiaomi.com</html>",
+        ));
+        assert!(!is_xiaomi_login_redirect_or_html(
+            reqwest::StatusCode::BAD_GATEWAY,
+            None,
+            Some("text/html"),
+            b"<html>502 Bad Gateway</html>",
+        ));
     }
 }

@@ -230,7 +230,12 @@ fn unknown_events_are_ignored() {
         .is_empty());
 
     let mut rs_am = StreamConverter::new(RS, AM).unwrap();
-    assert!(rs_am.push_event("event: response.reasoning.delta\ndata: {\"type\":\"response.reasoning.delta\",\"delta\":\"hmm\"}\n\n").unwrap().is_empty());
+    assert!(rs_am
+        .push_event(
+            "event: response.some_future_event\ndata: {\"type\":\"response.some_future_event\"}\n\n"
+        )
+        .unwrap()
+        .is_empty());
 
     let mut cc_am = StreamConverter::new(CC, AM).unwrap();
     assert!(cc_am.push_event("data: {\"id\":\"chatcmpl_1\",\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0}}\n\n").unwrap().is_empty());

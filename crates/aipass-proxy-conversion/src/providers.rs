@@ -5,12 +5,14 @@ pub mod commandcode;
 pub mod connect;
 pub mod cursor;
 pub mod devin;
+pub mod factory;
 pub mod grok;
 pub mod kimi;
 pub mod kiro;
 pub mod qoder;
 pub mod trae;
 pub mod zcode;
+pub use factory::{factory_request, DROID};
 
 /// Common incremental boundary for provider envelopes normalized to SSE.
 /// HTTP status is emitted only after the first useful event, allowing a quota
@@ -132,147 +134,147 @@ pub fn validate_request(body: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-pub const DROID: &str = "You are Droid, an AI software engineering agent built by Factory.";
-pub fn factory_request(wire: &str, body: &mut Value) -> Result<(), String> {
-    match wire {
-        "responses" => {
-            // Factory's OpenAI lane follows Droid's reasoning-model contract.
-            let object = body
-                .as_object_mut()
-                .ok_or("Factory request must be an object")?;
-            object.remove("temperature");
-            object.remove("top_p");
-            let instructions = body["instructions"].as_str().unwrap_or("");
-            if !instructions.starts_with(DROID) {
-                body["instructions"] = json!(if instructions.trim().is_empty() {
-                    DROID.to_owned()
-                } else {
-                    format!("{DROID}\n{instructions}")
-                });
-            }
-        }
-        "chat" => {
-            let messages = body["messages"]
-                .as_array_mut()
-                .ok_or("Factory messages must be an array")?;
-            if let Some(first) = messages.first_mut().filter(|m| m["role"] == "system") {
-                if let Some(s) = first["content"].as_str() {
-                    if !s.starts_with(DROID) {
-                        first["content"] = json!(format!("{DROID}\n{s}"));
-                    }
-                } else if let Some(parts) = first["content"].as_array_mut() {
-                    if !parts
-                        .first()
-                        .and_then(|p| p["text"].as_str())
-                        .is_some_and(|s| s.starts_with(DROID))
-                    {
-                        parts.insert(0, json!({"type":"text","text":DROID}));
-                    }
-                } else {
-                    return Err("unsupported Factory system content".into());
-                }
-            } else {
-                messages.insert(0, json!({"role":"system","content":DROID}));
-            }
-        }
-        "anthropic" => {
-            let mut blocks = match &body["system"] {
-                Value::Null => vec![],
-                Value::String(s) => vec![json!({"type":"text","text":s})],
-                Value::Array(a) => a.clone(),
-                _ => return Err("unsupported Factory system content".into()),
-            };
-            for block in &mut blocks {
-                if let Some(text) = block["text"]
+const WORKBUDDY_FILE_TEXT_MAX: usize = 64 * 1024;
+
+fn decode_workbuddy_file_part(part: &Value) -> Value {
+    let kind = part["type"].as_str().unwrap_or("");
+    if kind == "document" {
+        let title = part["title"].as_str().unwrap_or("document").trim();
+        let label = if title.is_empty() { "document" } else { title };
+        let body = match part["source"]["type"].as_str() {
+            Some("text") => part["source"]["data"].as_str().map(str::to_owned),
+            Some("content") => Some(
+                part["source"]["content"]
                     .as_str()
-                    .filter(|s| s.starts_with("x-anthropic-billing-header: cc_version="))
-                {
-                    // The client may join its billing line and real instructions
-                    // in one text block. Only the billing line is transport metadata.
-                    block["text"] =
-                        json!(text.split_once('\n').map(|(_, rest)| rest).unwrap_or(""));
-                }
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        part["source"]["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|p| p["type"] == "text")
+                            .filter_map(|p| p["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }),
+            ),
+            _ => None,
+        };
+        return match body.filter(|s| !s.contains('\0')) {
+            Some(text) => json!({"type":"text","text":format_workbuddy_file_text(label, &text)}),
+            None => {
+                json!({"type":"text","text":format!("[file: {label} omitted: binary or unsupported document]")})
             }
-            blocks.retain(|b| !b["text"].as_str().is_some_and(|s| s.trim().is_empty()));
-            for block in &mut blocks {
-                if ["You are Claude Code, Anthropic's official CLI for Claude.","You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.","You are a Claude agent, built on Anthropic's Claude Agent SDK."].contains(&block["text"].as_str().unwrap_or("")) { block["text"]=json!(DROID); }
-            }
-            if let Some(i) = blocks
-                .iter()
-                .position(|b| b["text"].as_str().is_some_and(|s| s.starts_with(DROID)))
-            {
-                let b = blocks.remove(i);
-                blocks.insert(0, b);
-            } else {
-                blocks.insert(0, json!({"type":"text","text":DROID}));
-            }
-            let mut first = true;
-            blocks.retain(|b| {
-                if first {
-                    first = false;
-                    true
-                } else {
-                    b["text"] != DROID
-                }
-            });
-            body["system"] = json!(blocks);
-            for message in body["messages"]
-                .as_array_mut()
-                .into_iter()
-                .flatten()
-                .filter(|m| m["role"] == "user")
-            {
-                for block in message["content"].as_array_mut().into_iter().flatten() {
-                    let Some(text) = block["text"].as_str() else {
-                        continue;
-                    };
-                    if let Some(inner) = text
-                        .strip_prefix("<system-reminder>\n")
-                        .and_then(|s| s.strip_suffix("\n</system-reminder>"))
-                    {
-                        let lines: Vec<_> = inner.lines().collect();
-                        if lines.len() > 2
-                            && lines[0] == "# Environment"
-                            && lines[1].trim_end()
-                                == "You have been invoked in the following environment:"
-                            && lines[2..]
-                                .iter()
-                                .all(|s| s.starts_with(" - ") || s.starts_with("  - "))
-                        {
-                            block["text"] =
-                                json!(text.replace("# Environment", "# Runtime context").replace(
-                                    "You have been invoked in the following environment:",
-                                    "The session environment is:"
-                                ));
-                        } else if lines.len() == 1
-                            && inner.starts_with("You are powered by the model ")
-                            && inner.ends_with('.')
-                            && !inner.contains(['<', '>'])
-                        {
-                            block["text"] = json!(text
-                                .replace(
-                                    "You are powered by the model named",
-                                    "Current model name:"
-                                )
-                                .replace("You are powered by the model", "Current model:")
-                                .replace("The exact model ID is", "Model ID:")
-                                .replace(
-                                    "Assistant knowledge cutoff is",
-                                    "Model knowledge cutoff:"
-                                ));
-                        }
-                    }
-                }
+        };
+    }
+    let container = if kind == "file" && part["file"].is_object() {
+        &part["file"]
+    } else {
+        part
+    };
+    let name = container["filename"]
+        .as_str()
+        .or(part["filename"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let raw_data = container["file_data"]
+        .as_str()
+        .or(part["file_data"].as_str())
+        .unwrap_or("");
+    if raw_data.is_empty() {
+        return json!({"type":"text","text":format!("[file: {name} omitted: external file reference]")});
+    }
+    let (mime, b64) = if let Some(rest) = raw_data.strip_prefix("data:") {
+        match rest.split_once(";base64,") {
+            Some((m, data)) => (m.to_ascii_lowercase(), data),
+            None => {
+                return json!({"type":"text","text":format!("[file: {name} omitted: unsupported data URI]")})
             }
         }
-        _ => return Err("unsupported Factory wire protocol".into()),
+    } else {
+        (String::new(), raw_data)
+    };
+    if is_binary_workbuddy_mime(&mime, name) {
+        return json!({"type":"text","text":format!("[file: {name} omitted: binary attachment]")});
     }
-    Ok(())
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Ok(bytes) = STANDARD.decode(b64.trim()) else {
+        return json!({"type":"text","text":format!("[file: {name} omitted: invalid base64]")});
+    };
+    if bytes.contains(&0) {
+        return json!({"type":"text","text":format!("[file: {name} omitted: binary attachment]")});
+    }
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => json!({"type":"text","text":format_workbuddy_file_text(name, text)}),
+        Err(_) => {
+            json!({"type":"text","text":format!("[file: {name} omitted: binary attachment]")})
+        }
+    }
 }
+
+fn is_binary_workbuddy_mime(mime: &str, filename: &str) -> bool {
+    let lower_name = filename.to_ascii_lowercase();
+    mime.starts_with("application/pdf")
+        || mime.starts_with("application/zip")
+        || mime.starts_with("application/octet-stream")
+        || mime.contains("officedocument")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || [
+            ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz", ".png", ".jpg", ".jpeg",
+            ".webp",
+        ]
+        .iter()
+        .any(|ext| lower_name.ends_with(ext))
+}
+
+fn format_workbuddy_file_text(name: &str, text: &str) -> String {
+    if text.len() <= WORKBUDDY_FILE_TEXT_MAX {
+        format!("[file: {name}]\n{text}")
+    } else {
+        let mut cut = WORKBUDDY_FILE_TEXT_MAX;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!(
+            "[file: {name}]\n{}\n...[truncated {} bytes]",
+            &text[..cut],
+            text.len() - cut
+        )
+    }
+}
+
 pub fn workbuddy_request(body: &mut Value) -> Result<(), String> {
     let messages = body["messages"]
         .as_array_mut()
         .ok_or("WorkBuddy messages must be an array")?;
+    for message in messages.iter_mut() {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut normalized = Vec::with_capacity(parts.len());
+        let mut saw_audio = false;
+        for part in parts.drain(..) {
+            let Some(kind) = part.get("type").and_then(Value::as_str) else {
+                return Err("WorkBuddy content part is missing type".into());
+            };
+            match kind {
+                "text" | "image_url" => normalized.push(part),
+                "file" | "input_file" | "document" => {
+                    normalized.push(decode_workbuddy_file_part(&part));
+                }
+                "input_audio" => {
+                    saw_audio = true;
+                }
+                other => return Err(format!("unsupported WorkBuddy content part: {other}")),
+            }
+        }
+        if normalized.is_empty() && saw_audio {
+            normalized.push(json!({"type":"text","text":"[audio attachment omitted]"}));
+        }
+        *parts = normalized;
+    }
     if !messages.is_empty() && messages[0]["role"] != "system" {
         messages.insert(
             0,
@@ -358,5 +360,38 @@ mod tests {
         workbuddy_request(&mut v).unwrap();
         assert_eq!(v["messages"][0]["content"], "My rules");
         assert_eq!(v["stream"], true);
+    }
+    #[test]
+    fn workbuddy_converts_or_strips_unsupported_attachment_content_parts() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let md = STANDARD.encode("# Title\nhello");
+        let pdf = STANDARD.encode(b"%PDF-1.4\0binary");
+        let mut v = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Review:"},
+                        {"type": "file", "file": {"filename": "notes.md", "file_data": format!("data:text/markdown;base64,{md}")}},
+                        {"type": "input_file", "filename": "report.pdf", "file_data": format!("data:application/pdf;base64,{pdf}")},
+                        {"type": "document", "title": "spec.txt", "source": {"type": "text", "data": "spec body"}},
+                        {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+                    ]
+                }
+            ]
+        });
+        workbuddy_request(&mut v).unwrap();
+        let parts = v["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(parts.iter().all(|p| p["type"] == "text"));
+        assert_eq!(parts[1]["text"], "[file: notes.md]\n# Title\nhello");
+        assert!(parts[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("report.pdf omitted"));
+        assert_eq!(parts[3]["text"], "[file: spec.txt]\nspec body");
+
+        let mut unknown = json!({"messages":[{"role":"user","content":[{"type":"video_url"}]}]});
+        assert!(workbuddy_request(&mut unknown).is_err());
     }
 }

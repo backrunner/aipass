@@ -142,7 +142,7 @@ pub(crate) fn am_stop_to_cc_finish(stop_reason: Option<&str>) -> &'static str {
 pub(crate) fn cc_finish_to_am_stop(finish_reason: Option<&str>, has_tools: bool) -> &'static str {
     match finish_reason {
         Some("length") => "max_tokens",
-        Some("content_filter") => "refusal",
+        Some("content_filter" | "content-filter") => "refusal",
         _ if has_tools => "tool_use",
         _ => "end_turn",
     }
@@ -257,12 +257,19 @@ pub(crate) fn openai_usage_to_am(
 fn am_to_cc(payload: Value) -> Result<Value, ConversionError> {
     let src = object(&payload, AM)?;
     let (text, tool_uses) = am_content_parts(src.get("content"));
+    let mut used_ids = std::collections::HashSet::new();
     let tool_calls: Vec<Value> = tool_uses
         .iter()
         .enumerate()
         .map(|(index, block)| {
+            let id = crate::claim_unique_tool_id(
+                &mut used_ids,
+                block.get("id").and_then(Value::as_str),
+                "call_conv_",
+                index,
+            );
             json!({
-                "id": block.get("id").cloned().unwrap_or_else(|| json!(format!("call_conv_{index}"))),
+                "id": id,
                 "type": "function",
                 "function": {
                     "name": block.get("name").cloned().unwrap_or(Value::Null),
@@ -325,12 +332,17 @@ fn am_to_rs(payload: Value) -> Result<Value, ConversionError> {
             "content": [{"type": "output_text", "text": text}],
         }));
     }
+    let mut used_ids = std::collections::HashSet::new();
     for (index, block) in tool_uses.iter().enumerate() {
-        let fallback = format!("call_conv_{index}");
-        let call_id = block.get("id").and_then(Value::as_str).unwrap_or(&fallback);
+        let call_id = crate::claim_unique_tool_id(
+            &mut used_ids,
+            block.get("id").and_then(Value::as_str),
+            "call_conv_",
+            index,
+        );
         output.push(json!({
             "type": "function_call",
-            "id": swap_id_prefix(call_id, "toolu_", "fc_"),
+            "id": swap_id_prefix(&call_id, "toolu_", "fc_"),
             "call_id": call_id,
             "name": block.get("name").cloned().unwrap_or(Value::Null),
             "arguments": json_string(block.get("input").unwrap_or(&Value::Null)),
@@ -405,6 +417,7 @@ fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
         _ => {}
     }
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+        let mut used_ids = std::collections::HashSet::new();
         for (index, call) in tool_calls.iter().enumerate() {
             let (name, input) = if call["type"] == "custom" {
                 (
@@ -417,9 +430,15 @@ fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
                     parse_tool_arguments(call.pointer("/function/arguments"), CC)?,
                 )
             };
+            let id = crate::claim_unique_tool_id(
+                &mut used_ids,
+                call.get("id").and_then(Value::as_str),
+                "toolu_conv_",
+                index,
+            );
             content.push(json!({
                 "type": "tool_use",
-                "id": call.get("id").cloned().unwrap_or_else(|| json!(format!("toolu_conv_{index}"))),
+                "id": id,
                 "name": name,
                 "input": input,
             }));
@@ -474,19 +493,11 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
     let mut content: Vec<Value> = Vec::new();
     let mut saw_tool = false;
     let mut saw_refusal = false;
+    let mut used_ids = std::collections::HashSet::new();
     for (index, item) in output.iter().enumerate() {
         match item.get("type").and_then(Value::as_str) {
             Some("reasoning") => {
-                let text = item
-                    .get("summary")
-                    .and_then(Value::as_array)
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter_map(|p| p.get("text").and_then(Value::as_str))
-                            .collect::<String>()
-                    })
-                    .unwrap_or_default();
+                let text = crate::reasoning::responses_reasoning(item);
                 if !text.is_empty() {
                     content.push(json!({"type":"thinking","thinking":text}));
                 }
@@ -513,9 +524,17 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
             }
             Some("function_call") => {
                 saw_tool = true;
+                let id = crate::claim_unique_tool_id(
+                    &mut used_ids,
+                    item.get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str),
+                    "toolu_conv_",
+                    index,
+                );
                 content.push(json!({
                     "type": "tool_use",
-                    "id": item.get("call_id").or_else(|| item.get("id")).cloned().unwrap_or_else(|| json!(format!("toolu_conv_{index}"))),
+                    "id": id,
                     "name": item.get("name").cloned().unwrap_or(Value::Null),
                     "input": parse_tool_arguments(item.get("arguments"), RS)?,
                 }));
@@ -526,11 +545,12 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
 
     let incomplete = src.get("status").and_then(Value::as_str) == Some("incomplete");
     let stop_reason = if incomplete
-        && payload
-            .pointer("/incomplete_details/reason")
-            .and_then(Value::as_str)
-            == Some("content_filter")
-    {
+        && matches!(
+            payload
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str),
+            Some("content_filter" | "content-filter")
+        ) {
         "refusal"
     } else if incomplete {
         "max_tokens"

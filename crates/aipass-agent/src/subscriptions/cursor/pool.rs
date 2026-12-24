@@ -22,10 +22,12 @@ struct Entry {
     session: String,
     context: [u8; 32],
     outbound: Option<UpstreamProxyConfig>,
+    created: Instant,
     commands: mpsc::Sender<Turn>,
     abort: watch::Sender<bool>,
     state: Mutex<State>,
 }
+const MAX_RUN_AGE: Duration = Duration::from_secs(840);
 struct State {
     busy: bool,
     closed: bool,
@@ -147,7 +149,7 @@ fn validate(state: &State, body: &Value) -> Result<()> {
     let messages = body["messages"]
         .as_array()
         .ok_or("Cursor messages must be an array")?;
-    if messages.len() != state.history_len + 1 + state.pending.len()
+    if messages.len() <= state.history_len + 1
         || digest(&json!(&messages[..state.history_len])) != state.history
     {
         return Err("Cursor native history changed; restart the conversation".into());
@@ -176,17 +178,24 @@ fn validate(state: &State, body: &Value) -> Result<()> {
                 .ok_or("Cursor call arguments missing")?,
         )
         .map_err(|_| "invalid Cursor call arguments")?;
+        let tool_schema = body["tools"]
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["function"]["name"] == expected.name))
+            .and_then(|t| t["function"].get("parameters"));
         if !seen.insert(id)
             || call["type"] != "function"
             || call["function"]["name"] != expected.name
-            || args != expected.arguments
+            || !codec::arguments_match(&args, &expected.arguments, tool_schema)
         {
             return Err("Cursor pending call changed".into());
         }
     }
-    let results = &messages[state.history_len + 1..];
+    let results = codec::fold_continuation_results(&messages[state.history_len + 1..])?;
+    if results.len() != state.pending.len() {
+        return Err("Cursor native history changed; restart the conversation".into());
+    }
     let mut seen = HashSet::new();
-    for result in results {
+    for result in &results {
         let id = result["tool_call_id"]
             .as_str()
             .ok_or("Cursor result id missing")?;
@@ -194,15 +203,7 @@ fn validate(state: &State, body: &Value) -> Result<()> {
         {
             return Err("return exactly one result per pending Cursor call".into());
         }
-        if !(result["content"].is_string()
-            || result["content"].as_array().is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .all(|b| b["type"] == "text" && b["text"].is_string())
-            }))
-        {
-            return Err("Cursor native continuation requires text tool results".into());
-        }
+        codec::validate_result_content(&result["content"])?;
     }
     Ok(())
 }
@@ -245,11 +246,38 @@ fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
     if pool.calls.len() > 4096 {
         return Err("Cursor session history capacity reached; restart the proxy".into());
     }
-    let result_id = body["messages"]
+    let messages = body["messages"]
         .as_array()
-        .and_then(|messages| messages.last())
-        .filter(|m| m["role"] == "tool")
-        .and_then(|m| m["tool_call_id"].as_str());
+        .ok_or("Cursor messages missing")?;
+    let cont_ids = codec::continuation_call_ids(messages);
+    let result_id = cont_ids.last().copied();
+    let mut retired_for_age = false;
+    pool.entries.retain(|_, entry| {
+        let parked_old = entry.created.elapsed() > MAX_RUN_AGE
+            && entry
+                .state
+                .lock()
+                .is_ok_and(|s| !s.busy && s.parked && !s.closed);
+        if parked_old {
+            let matches_turn = entry.owner == owner
+                && result_id.map_or_else(
+                    || !c.session.is_empty() && entry.session == c.session,
+                    |id| {
+                        entry
+                            .state
+                            .lock()
+                            .is_ok_and(|s| s.pending.iter().any(|call| call.id == id))
+                    },
+                );
+            if matches_turn {
+                retired_for_age = true;
+            }
+            entry.abort.send_replace(true);
+            return false;
+        }
+        true
+    });
+
     let existing = pool
         .entries
         .values()
@@ -271,15 +299,10 @@ fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
             return Ok(entry);
         }
     }
-    if body["messages"]
-        .as_array()
-        .and_then(|m| m.last())
-        .is_some_and(|m| {
-            m["role"] == "tool"
-                && m["tool_call_id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("call_aipass_cursor_"))
-        })
+    if !retired_for_age
+        && cont_ids
+            .iter()
+            .any(|id| id.starts_with("call_aipass_cursor_"))
     {
         return Err("Cursor native session expired; restart the conversation".into());
     }
@@ -288,9 +311,6 @@ fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
     if pool.entries.len() >= 32 || pool.entries.values().filter(|e| e.owner == owner).count() >= 8 {
         return Err("Cursor native session capacity reached".into());
     }
-    let messages = body["messages"]
-        .as_array()
-        .ok_or("Cursor messages missing")?;
     let (commands, receiver) = mpsc::channel(1);
     let (abort, cancellation) = watch::channel(false);
     let entry = Arc::new(Entry {
@@ -299,6 +319,7 @@ fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
         session: c.session.clone(),
         context: signature,
         outbound: c.outbound.clone(),
+        created: Instant::now(),
         commands,
         abort,
         state: Mutex::new(State {

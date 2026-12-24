@@ -145,6 +145,29 @@ pub(super) async fn models(c: &Context) -> Result<Value> {
     .await?;
     parse_models(&v, &format!("{}/mavis/api/v1/llm/v1", site.llm))
 }
+fn verified_limits(id: &str) -> Option<(u64, u64)> {
+    match id {
+        "MiniMax-M3" | "MiniMax-M3.1-Flash" | "MiniMax-M3.1-Flash-Preview" => {
+            Some((1_048_576, 524_288))
+        }
+        "MiniMax-M4" => Some((1_048_536, 262_144)),
+        _ => None,
+    }
+}
+
+fn max_context_option(row: &Value) -> Option<u64> {
+    row["context_window_options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                .filter(|n| *n > 0)
+        })
+        .max()
+}
+
 fn parse_models(v: &Value, base: &str) -> Result<Value> {
     let config = v["providers"]
         .as_array()
@@ -157,13 +180,22 @@ fn parse_models(v: &Value, base: &str) -> Result<Value> {
         .ok_or("MiniMax returned no models")?;
     let mut out = json!({});
     for (id, row) in rows.iter().take(4096) {
+        let mut context = row["limit"]["context"].as_u64().unwrap_or(0);
+        let mut output = row["limit"]["output"].as_u64().unwrap_or(0);
+        if let Some(opt) = max_context_option(row) {
+            context = context.max(opt);
+        }
+        if let Some((v_ctx, v_out)) = verified_limits(id) {
+            context = v_ctx;
+            output = v_out;
+        }
         let mut m = model(
             id,
             row["name"].as_str().unwrap_or(id),
             "anthropic",
             base,
-            row["limit"]["context"].as_u64().unwrap_or(0),
-            row["limit"]["output"].as_u64().unwrap_or(0),
+            context,
+            output,
         );
         m["reasoning"] = json!(row["reasoning"] != false);
         m["attachment"] = json!(row["attachment"] == true);
@@ -338,12 +370,28 @@ pub(super) async fn usage(c: &Context) -> Result<Value> {
                 .header("X-Group-Id", group),
         )
         .await?;
-        result["windows"] = json!(super::plan_quota::minimax(&v)?);
+        let mut windows = super::plan_quota::minimax(&v)?;
+        apply_paid_credit_spillover(&mut windows, data, c.policy.allow_paid_credits);
+        result["windows"] = json!(windows);
     }
     if has_plan.is_none() && result["balance"].is_null() {
         return Err("MiniMax returned no membership allowance".into());
     }
     Ok(result)
+}
+
+fn apply_paid_credit_spillover(windows: &mut [Value], data: &Value, allow_paid_credits: bool) {
+    let has_paid_credits = allow_paid_credits
+        && device::percent(&data["op_credit_summary"]["total_remaining_amount"])
+            .is_some_and(|n| n > 0.);
+    if !has_paid_credits {
+        return;
+    }
+    for window in windows {
+        if window["used"].as_f64().is_some_and(|u| u >= 100.) {
+            window["aside"] = json!(true);
+        }
+    }
 }
 pub(super) async fn generate(c: &mut Context, m: &Value, mut body: Value) -> Result<()> {
     match s(m, "thinkingMode") {
@@ -397,5 +445,52 @@ mod tests {
         let m=parse_models(&json!({"providers":[{"providerId":"minimax","config":{"models":{"one":{"thinking_config":{"mode":"forced_on"},"thinking":{"effortOptions":["default","high"]}}}}}]}),"https://agent.minimax.io/mavis/api/v1/llm/v1").unwrap();
         assert_eq!(m["one"]["wire"], "anthropic");
         assert_eq!(m["one"]["variants"]["high"]["reasoningEffort"], "high");
+    }
+    #[test]
+    fn flagship_limits_context_window_options_and_paid_credit_spillover_apply() {
+        let m = parse_models(
+            &json!({"providers":[{"providerId":"minimax","config":{"models":{
+                "MiniMax-M3":{"limit":{"context":204800,"output":131072}},
+                "MiniMax-M3.1-Flash":{"limit":{"context":204800,"output":131072}},
+                "MiniMax-M4":{"limit":{"context":204800,"output":131072},"context_window_options":[1048576]},
+                "DeepSeek-Flash":{"limit":{"context":400000,"output":128000},"context_window_options":["1000000","invalid",200000]}
+            }}}]}),
+            "https://agent.minimax.io/mavis/api/v1/llm/v1",
+        )
+        .unwrap();
+        assert_eq!(
+            m["MiniMax-M3"]["limit"],
+            json!({"context":1_048_576,"output":524_288})
+        );
+        assert_eq!(
+            m["MiniMax-M3.1-Flash"]["limit"],
+            json!({"context":1_048_576,"output":524_288})
+        );
+        assert_eq!(
+            m["MiniMax-M4"]["limit"],
+            json!({"context":1_048_536,"output":262_144})
+        );
+        assert_eq!(
+            m["DeepSeek-Flash"]["limit"],
+            json!({"context":1_000_000,"output":128_000})
+        );
+
+        let mut ws = vec![
+            json!({"name":"Allowance","used":100.0}),
+            json!({"name":"7 days","used":42.0}),
+        ];
+        apply_paid_credit_spillover(
+            &mut ws,
+            &json!({"op_credit_summary":{"total_remaining_amount":150}}),
+            false,
+        );
+        assert!(ws[0].get("aside").is_none());
+        apply_paid_credit_spillover(
+            &mut ws,
+            &json!({"op_credit_summary":{"total_remaining_amount":150}}),
+            true,
+        );
+        assert_eq!(ws[0]["aside"], true);
+        assert!(ws[1].get("aside").is_none());
     }
 }

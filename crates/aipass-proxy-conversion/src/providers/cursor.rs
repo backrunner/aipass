@@ -6,7 +6,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 mod retained;
-pub use retained::PendingCall;
+pub use retained::{
+    arguments_match, continuation_call_ids, fold_continuation_results, is_pure_system_reminders,
+    validate_result_content, PendingCall,
+};
 
 const NAMESPACE: &str = "aipass";
 const CALL: &str = "CallDynamicTool";
@@ -518,15 +521,19 @@ pub fn failure(status: u16, v: &Value) -> (u16, String) {
         }
     }
     let low = msg.to_lowercase();
-    let status = if low.contains("region") || code == "permission_denied" {
+    let has_quota_word = ["quota", "rate limit", "usage limit"]
+        .iter()
+        .any(|s| low.contains(s));
+    let status = if low.contains("region")
+        || code == "permission_denied"
+        || (!has_quota_word
+            && (code == "resource_exhausted" || status == 429)
+            && low.starts_with("model unavailable on free"))
+    {
         403
     } else if code == "unauthenticated" || status == 401 {
         401
-    } else if code == "resource_exhausted"
-        || ["quota", "rate limit", "usage limit"]
-            .iter()
-            .any(|s| low.contains(s))
-    {
+    } else if code == "resource_exhausted" || has_quota_word {
         429
     } else if code == "invalid_argument"
         || ["too long", "context length", "too many tokens"]
@@ -807,6 +814,7 @@ impl CursorStream {
                             arguments: args.clone(),
                             request_id: id,
                             exec: exec.clone(),
+                            received_at: std::time::Instant::now(),
                         });
                     }
                     batch.chunks.extend(self.chat.delta(json!({"tool_calls":[{"index":index,"id":cid,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})));
@@ -833,7 +841,10 @@ impl CursorStream {
             }
         }
         let response = if let Some(a) = answer {
-            bytes(2, &[uint(1, id), string(15, &exec), a].concat())
+            bytes(
+                2,
+                &[uint(1, id), string(15, &exec), uint(39, 0), a].concat(),
+            )
         } else {
             bytes(
                 5,

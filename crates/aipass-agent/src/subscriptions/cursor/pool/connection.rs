@@ -36,7 +36,7 @@ pub(super) fn start(
         let mut outer_abort = abort.clone();
         let result=async {
             if *abort.borrow() {return Err("Cursor request cancelled".into());}
-            let client=transport(outbound.as_ref())?;
+            let client=super::super::run_transport(outbound.as_ref())?;
             #[cfg(test)]
             let client=if base.as_ref().is_some_and(|b|b.starts_with("http://127.0.0.1:")) { Client::builder().no_proxy().http2_prior_knowledge().build().unwrap() } else {client};
             let run=codec::request(&first.body,&model,&entry.session)?;
@@ -84,7 +84,10 @@ pub(super) fn start(
                         // old. An uncertain result upload is never reconstructed.
                         if created.elapsed()>Duration::from_secs(840) {return Err("Cursor native connection retired; restart the conversation".into());}
                         let messages=turn.body["messages"].as_array().ok_or("Cursor messages missing")?;
-                        let first_result=messages.iter().rposition(|m|m["role"]!="tool").map_or(0,|i|i+1);
+                        let first_result={
+                            let state=entry.state.lock().map_err(|_|"Cursor session unavailable")?;
+                            state.history_len.saturating_add(1)
+                        };
                         let frames=converter.resume(&messages[first_result..],&format!("chatcmpl-{}",hex_id()))?;
                         {
                             let mut state=entry.state.lock().map_err(|_|"Cursor session unavailable")?;

@@ -491,6 +491,7 @@ pub(crate) fn status_affects_circuit(status: StatusCode) -> bool {
         || matches!(
             status,
             StatusCode::UNAUTHORIZED
+                | StatusCode::PAYMENT_REQUIRED
                 | StatusCode::FORBIDDEN
                 | StatusCode::REQUEST_TIMEOUT
                 | StatusCode::TOO_MANY_REQUESTS

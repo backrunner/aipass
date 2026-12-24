@@ -49,14 +49,120 @@ fn unix_millis() -> i64 {
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
 }
 
-pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+fn parse_retry_after_ms(raw: &str) -> Option<Duration> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
     }
-    httpdate::parse_http_date(value)
-        .ok()
-        .map(|at| at.duration_since(SystemTime::now()).unwrap_or_default())
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(value.parse::<u64>().map_or(MAX_RETRY_AFTER, |ms| {
+            Duration::from_millis(ms).min(MAX_RETRY_AFTER)
+        }));
+    }
+    let ms = value.parse::<f64>().ok()?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    let max_ms = MAX_RETRY_AFTER.as_millis() as f64;
+    if ms >= max_ms {
+        Some(MAX_RETRY_AFTER)
+    } else {
+        Some(Duration::from_secs_f64(ms / 1000.0))
+    }
+}
+
+fn parse_retry_after_secs_or_date(raw: &str) -> Option<Duration> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(value.parse::<u64>().map_or(MAX_RETRY_AFTER, |secs| {
+            Duration::from_secs(secs).min(MAX_RETRY_AFTER)
+        }));
+    }
+    if let Ok(secs) = value.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some(if secs >= MAX_RETRY_AFTER.as_secs_f64() {
+                MAX_RETRY_AFTER
+            } else {
+                Duration::from_secs_f64(secs)
+            });
+        }
+    }
+    httpdate::parse_http_date(value).ok().map(|at| {
+        at.duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .min(MAX_RETRY_AFTER)
+    })
+}
+
+fn header_json_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Array(arr) => arr.first().and_then(header_json_text),
+        _ => None,
+    }
+}
+
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_ms)
+    {
+        return Some(ms);
+    }
+    headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_retry_after_secs_or_date)
+}
+
+pub(crate) fn carried_retry_after(value: &serde_json::Value) -> Option<Duration> {
+    let root = rejection::unwrap_single(value);
+    for ptr in ["/error/headers", "/response/error/headers", "/headers"] {
+        let Some(headers) = root.pointer(ptr).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("retry-after-ms") {
+                if let Some(delay) = header_json_text(v).and_then(|s| parse_retry_after_ms(&s)) {
+                    return Some(delay.min(MAX_RETRY_AFTER));
+                }
+            }
+        }
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("retry-after") {
+                if let Some(delay) =
+                    header_json_text(v).and_then(|s| parse_retry_after_secs_or_date(&s))
+                {
+                    return Some(delay.min(MAX_RETRY_AFTER));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn copilot_quota_cooldown(target: &ResolvedTarget, policy: &RetryPolicy) -> Duration {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(reset_secs) = target
+        .quota
+        .iter()
+        .filter_map(|w| w.resets_at)
+        .filter(|at| *at > now)
+        .min()
+    {
+        return Duration::from_secs((reset_secs - now).clamp(60, 3600));
+    }
+    Duration::from_secs(policy.circuit_open_seconds.clamp(300, 3600))
 }
 
 pub(super) fn all_limited<'a>(
@@ -119,8 +225,14 @@ impl LimitObservation {
         }
     }
     pub(super) fn mark(&self, state: &RuntimeState) {
+        self.mark_with_delay(state, None);
+    }
+
+    pub(super) fn mark_with_delay(&self, state: &RuntimeState, override_delay: Option<Duration>) {
         let id = self.target;
-        let delay = self.delay;
+        let delay = override_delay
+            .map(|d| d.clamp(Duration::from_millis(1), MAX_RETRY_AFTER))
+            .unwrap_or(self.delay);
         let now = unix_millis();
         if let Ok(mut limits) = state.rate_limits.lock() {
             limits.entries.retain(|_, (at, wait)| at.elapsed() < *wait);
@@ -131,7 +243,7 @@ impl LimitObservation {
                     .insert(self.credential.clone(), (Instant::now(), delay));
             }
         }
-        if let Err(err) = self.persist(&state.usage, now) {
+        if let Err(err) = self.persist(&state.usage, now, delay) {
             state.usage.log_diagnostic(
                 "error",
                 format!("event=proxy.cooldown.persist_failed target_id={id} error={err}"),
@@ -154,14 +266,14 @@ impl LimitObservation {
         );
     }
 
-    fn persist(&self, store: &UsageStore, now: i64) -> Result<(), ProxyError> {
+    fn persist(&self, store: &UsageStore, now: i64, delay: Duration) -> Result<(), ProxyError> {
         let mut db = store.connection.lock().map_err(|_| ProxyError::Poisoned)?;
         let tx = db.transaction()?;
         tx.execute(
             "DELETE FROM proxy_rate_limits WHERE retry_at_ms <= ?1",
             [now],
         )?;
-        let millis = self.delay.as_nanos().div_ceil(1_000_000);
+        let millis = delay.as_nanos().div_ceil(1_000_000);
         let deadline = now.saturating_add(i64::try_from(millis).unwrap_or(i64::MAX));
         tx.execute(
             "INSERT INTO proxy_rate_limits(provider_entry_id, secret_id, retry_at_ms) VALUES (?1, ?2, ?3)

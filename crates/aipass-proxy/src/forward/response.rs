@@ -42,14 +42,7 @@ pub(super) async fn deliver_upstream_response(
         health.entry(target.config.id).or_default().last_status = Some(status.as_u16());
     }
     if is_upstream_error_status(status) {
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            mark_rate_limited(
-                state,
-                target,
-                retry_after(&response.headers),
-                &route.config.retry,
-            );
-        }
+        let header_retry = retry_after(&response.headers);
         let detail = diagnostics::upstream::read_error_stream(
             response.body,
             target,
@@ -57,6 +50,7 @@ pub(super) async fn deliver_upstream_response(
             status,
         )
         .await;
+        let retry_delay = header_retry.or(detail.retry_after);
         state.usage.log_upstream_error(
             ctx.request_id,
             route.config.id,
@@ -68,7 +62,28 @@ pub(super) async fn deliver_upstream_response(
         if detail.denied {
             return ctx.denied(status);
         }
-        if status != StatusCode::TOO_MANY_REQUESTS && status_affects_circuit(status) {
+        let copilot_402 = status == StatusCode::PAYMENT_REQUIRED
+            && matches!(
+                target.upstream_kind,
+                UpstreamKind::Copilot | UpstreamKind::CopilotCli
+            );
+        let quota_status = matches!(
+            status,
+            StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        );
+        let overload_wait = retry_delay.is_some() && (status.as_u16() == 529 || detail.overloaded);
+        if copilot_402 {
+            let cooldown = retry_delay
+                .unwrap_or_else(|| rate_limit::copilot_quota_cooldown(target, &route.config.retry));
+            mark_rate_limited(state, target, Some(cooldown), &route.config.retry);
+        } else if status == StatusCode::TOO_MANY_REQUESTS
+            || (quota_status && detail.rate_limited)
+            || overload_wait
+        {
+            mark_rate_limited(state, target, retry_delay, &route.config.retry);
+        } else if (status == StatusCode::BAD_REQUEST && detail.invalid_api_key)
+            || status_affects_circuit(status)
+        {
             mark_failure(state, target.config.id, &route.config.retry);
         } else {
             clear_rejected_session(state, route.config.id, ctx.session_key, target.config.id);
@@ -140,16 +155,19 @@ pub(super) async fn deliver_upstream_response(
         let route_id = route.config.id;
         let target_id = target.config.id;
         let mut errors = diagnostics::upstream::ErrorEvents::default();
-        let limit = rate_limit::LimitObservation::new(
-            target,
-            retry_after(&response_headers),
-            &route.config.retry,
-        );
+        let header_retry = retry_after(&response_headers);
+        let limit = rate_limit::LimitObservation::new(target, header_retry, &route.config.retry);
         upstream_stream = Box::pin(upstream_stream.map(move |chunk| {
             if let Ok(bytes) = &chunk {
                 if let Some(error) = errors.observe(bytes) {
-                    if rejection::rate_limited(&error) {
-                        limit.mark(&diagnostic_state);
+                    let effective_delay =
+                        header_retry.or_else(|| rate_limit::carried_retry_after(&error));
+                    if rejection::rate_limited(&error)
+                        || (effective_delay.is_some()
+                            && (rejection::overloaded(&error)
+                                || matches!(error["status"].as_u64(), Some(429 | 529))))
+                    {
+                        limit.mark_with_delay(&diagnostic_state, effective_delay);
                     }
                     diagnostics::upstream::log_wire_error(
                         &diagnostic_state,
@@ -197,15 +215,11 @@ pub(super) async fn deliver_upstream_response(
         first_token_observed.then(|| ctx.attempt_started.elapsed().as_millis() as u64);
     let upstream_protocol = target_protocol;
     let inbound_protocol = route.config.inbound_protocol;
-    let model = ctx.model.clone();
-    let model_pricing = model.as_deref().and_then(|model| {
-        ctx.pricing
-            .iter()
-            .filter(|item| item.model == model || model.starts_with(&item.model))
-            .max_by_key(|item| item.model.len())
-            .cloned()
-    });
-    let record = UsageRecord {
+    let mut model = ctx.model.clone();
+    let mut model_pricing = model
+        .as_deref()
+        .and_then(|m| sse::match_model_pricing(ctx.pricing, m).cloned());
+    let mut record = UsageRecord {
         id: ctx.request_id,
         started_at: ctx.started_at,
         duration_ms: ctx.started.elapsed().as_millis() as u64,
@@ -293,13 +307,12 @@ pub(super) async fn deliver_upstream_response(
             if rejection::denied(status, &buffered) {
                 return ctx.denied(status);
             }
-            if serde_json::from_slice(&buffered).is_ok_and(|v| rejection::rate_limited(&v)) {
-                mark_rate_limited(
-                    state,
-                    target,
-                    retry_after(&response_headers),
-                    &route.config.retry,
-                );
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buffered) {
+                let delay =
+                    retry_after(&response_headers).or_else(|| rate_limit::carried_retry_after(&v));
+                if rejection::rate_limited(&v) || (delay.is_some() && rejection::overloaded(&v)) {
+                    mark_rate_limited(state, target, delay, &route.config.retry);
+                }
             }
             return ctx.fail(
                 Some(status),
@@ -325,15 +338,24 @@ pub(super) async fn deliver_upstream_response(
                 }
             };
         }
-        if !streaming_response && inbound_protocol == ProxyProtocol::OpenAiResponses {
-            #[derive(Deserialize)]
-            struct ResponseId {
-                id: Option<String>,
+        if !streaming_response {
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&buffered) {
+                if inbound_protocol == ProxyProtocol::OpenAiResponses {
+                    response_id = parsed
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(normalize_session_affinity_key);
+                }
+                if let Some(served) = sse::extract_served_model(&parsed) {
+                    if sse::should_adopt_served_model(model.as_deref(), model_pricing.is_some()) {
+                        model_pricing = sse::match_model_pricing(ctx.pricing, &served)
+                            .cloned()
+                            .or(model_pricing);
+                        model = Some(served.clone());
+                        record.model = Some(served);
+                    }
+                }
             }
-            response_id = serde_json::from_slice::<ResponseId>(&buffered)
-                .ok()
-                .and_then(|response| response.id)
-                .and_then(|id| normalize_session_affinity_key(&id));
         }
         if conversion && !streaming_response {
             converted_payload = serde_json::from_slice::<serde_json::Value>(&buffered)

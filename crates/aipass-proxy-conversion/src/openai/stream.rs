@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
@@ -32,7 +32,7 @@ fn chunk(value: Value) -> String {
     format!("data: {value}\n\n")
 }
 
-pub(super) fn unique_id() -> String {
+fn unique_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!(
         "conv_{}_{}",
@@ -42,13 +42,23 @@ pub(super) fn unique_id() -> String {
 }
 
 #[derive(Default)]
+struct PendingChatTool {
+    output_index: Option<usize>,
+    custom: bool,
+    raw_id: String,
+    claimed_id: Option<String>,
+    name: String,
+    buffered_args: String,
+}
+
+#[derive(Default)]
 pub(crate) struct ChatToResponses {
     id: String,
     model: Value,
     created: Value,
     output: Vec<Value>,
-    tools: HashMap<u64, usize>,
-    tool_identities: HashMap<u64, String>,
+    tools: BTreeMap<u64, PendingChatTool>,
+    used_call_ids: HashSet<String>,
     text: Option<usize>,
     reasoning: Option<usize>,
     refusal: Option<usize>,
@@ -108,18 +118,35 @@ impl ChatToResponses {
         };
         let index = slot.unwrap_or_else(|| {
             let id = format!("{}_item_{}", self.id, self.output.len());
-            let item = if thinking { json!({"id":id, "type":"reasoning", "summary":[]}) }
-                else { json!({"id":id, "type":"message", "role":"assistant", "status":"in_progress", "content":[]}) };
+            let item = if thinking {
+                json!({"id":id, "type":"reasoning", "summary":[]})
+            } else {
+                json!({"id":id, "type":"message", "role":"assistant", "status":"in_progress", "content":[]})
+            };
             let index = self.add(item, out);
-            let part = if thinking { json!({"type":"summary_text", "text":""}) }
-                else if refusal { json!({"type":"refusal", "refusal":""}) }
-                else { json!({"type":"output_text", "text":"", "annotations":[]}) };
-            let kind = if thinking { "response.reasoning_summary_part.added" } else { "response.content_part.added" };
+            let part = if thinking {
+                json!({"type":"summary_text", "text":""})
+            } else if refusal {
+                json!({"type":"refusal", "refusal":""})
+            } else {
+                json!({"type":"output_text", "text":"", "annotations":[]})
+            };
+            let kind = if thinking {
+                "response.reasoning_summary_part.added"
+            } else {
+                "response.content_part.added"
+            };
             let mut added = json!({"type":kind, "item_id":id, "output_index":index, "part":part});
             added[if thinking { "summary_index" } else { "content_index" }] = json!(0);
             self.emit(added, out);
             self.output[index][if thinking { "summary" } else { "content" }] = json!([part]);
-            if thinking { self.reasoning = Some(index); } else if refusal { self.refusal = Some(index); } else { self.text = Some(index); }
+            if thinking {
+                self.reasoning = Some(index);
+            } else if refusal {
+                self.refusal = Some(index);
+            } else {
+                self.text = Some(index);
+            }
             index
         });
         let list = if thinking { "summary" } else { "content" };
@@ -219,58 +246,126 @@ impl ChatToResponses {
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for (position, call) in calls.iter().enumerate() {
                     let key = crate::chat::tool_index(call, position)?;
-                    let index = if let Some(index) = self.tools.get(&key) {
-                        *index
-                    } else {
-                        let custom = call["type"] == "custom" || call.get("custom").is_some();
-                        let field = if custom { "custom" } else { "function" };
-                        let call_id = call
-                            .get("id")
+                    let fallback_prefix = format!("call_{}_", self.id);
+                    let mut emit_added = None;
+                    let mut updated_output_id = None;
+                    let mut updated_output_name = None;
+                    let mut emit_arg_delta = None;
+                    {
+                        let tool = self.tools.entry(key).or_default();
+                        tool.custom |= call["type"] == "custom" || call.get("custom").is_some();
+                        let field = if tool.custom { "custom" } else { "function" };
+                        let arg = if tool.custom { "input" } else { "arguments" };
+
+                        let prev_raw_id = tool.raw_id.clone();
+                        if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
+                            crate::chat::identity(&mut tool.raw_id, id);
+                        }
+                        if let Some(name) = call[field]
+                            .get("name")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("call_{}_{}", self.id, key));
-                        let mut item = json!({"id":format!("{}_call_{key}", self.id), "type":if custom { "custom_tool_call" } else { "function_call" }, "call_id":call_id, "name":call[field]["name"], "status":"in_progress"});
-                        item[if custom { "input" } else { "arguments" }] = json!("");
-                        let index = self.add(item, &mut out);
-                        self.tools.insert(key, index);
-                        index
-                    };
-                    if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) {
-                        let identity = self.tool_identities.entry(key).or_default();
-                        crate::chat::identity(identity, id);
-                        // The final item owns the complete identity, including
-                        // metadata first supplied after the added event.
-                        self.output[index]["call_id"] = json!(identity);
+                        {
+                            crate::chat::identity(&mut tool.name, name);
+                            if let Some(idx) = tool.output_index {
+                                updated_output_name = Some((idx, tool.name.clone()));
+                            }
+                        }
+
+                        if let Some(idx) = tool.output_index {
+                            if tool.raw_id != prev_raw_id && !tool.raw_id.is_empty() {
+                                if let Some(old) = tool.claimed_id.take() {
+                                    self.used_call_ids.remove(&old);
+                                }
+                                let claimed = crate::claim_unique_tool_id(
+                                    &mut self.used_call_ids,
+                                    Some(tool.raw_id.as_str()),
+                                    &fallback_prefix,
+                                    key as usize,
+                                );
+                                tool.claimed_id = Some(claimed.clone());
+                                updated_output_id = Some((idx, claimed));
+                            }
+                        }
+
+                        let incoming_arg = call[field].get(arg).filter(|v| !v.is_null()).map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        });
+
+                        if let Some(output_index) = tool.output_index {
+                            if let Some(text) = incoming_arg.filter(|s| !s.is_empty()) {
+                                emit_arg_delta = Some((output_index, tool.custom, text));
+                            }
+                        } else {
+                            if let Some(text) = incoming_arg {
+                                if tool.buffered_args.len().saturating_add(text.len())
+                                    > 4 * 1024 * 1024
+                                {
+                                    return Err(invalid(
+                                        CC,
+                                        "tool arguments exceed conversion limit",
+                                    ));
+                                }
+                                tool.buffered_args.push_str(&text);
+                            }
+                            if !tool.name.is_empty() {
+                                let claimed = crate::claim_unique_tool_id(
+                                    &mut self.used_call_ids,
+                                    (!tool.raw_id.is_empty()).then_some(tool.raw_id.as_str()),
+                                    &fallback_prefix,
+                                    key as usize,
+                                );
+                                tool.claimed_id = Some(claimed.clone());
+                                let mut item = json!({
+                                    "id": format!("{}_call_{key}", self.id),
+                                    "type": if tool.custom { "custom_tool_call" } else { "function_call" },
+                                    "call_id": claimed,
+                                    "name": tool.name,
+                                    "status": "in_progress",
+                                });
+                                item[arg] = json!("");
+                                let flushed = std::mem::take(&mut tool.buffered_args);
+                                emit_added = Some((key, item, tool.custom, flushed));
+                            }
+                        }
                     }
-                    let custom = self.output[index]["type"] == "custom_tool_call";
-                    let field = if custom { "custom" } else { "function" };
-                    if let Some(name) = call[field].get("name").filter(|v| v.as_str() != Some("")) {
-                        let mut previous = string(self.output[index].get("name")).to_owned();
-                        crate::chat::identity(&mut previous, string(Some(name)));
-                        self.output[index]["name"] = json!(previous);
+
+                    if let Some((idx, claimed)) = updated_output_id {
+                        self.output[idx]["call_id"] = json!(claimed);
                     }
-                    let arg = if custom { "input" } else { "arguments" };
-                    if let Some(value) = call[field].get(arg).filter(|v| !v.is_null()) {
-                        let text = value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string());
-                        let previous = string(self.output[index].get(arg));
-                        self.output[index][arg] = json!(format!("{previous}{text}"));
+                    if let Some((idx, name)) = updated_output_name {
+                        self.output[idx]["name"] = json!(name);
+                    }
+                    if let Some((tool_key, item, custom, flushed)) = emit_added {
+                        let idx = self.add(item, &mut out);
+                        if let Some(tool) = self.tools.get_mut(&tool_key) {
+                            tool.output_index = Some(idx);
+                        }
+                        if !flushed.is_empty() {
+                            emit_arg_delta = Some((idx, custom, flushed));
+                        }
+                    }
+                    if let Some((idx, custom, text)) = emit_arg_delta {
+                        let arg = if custom { "input" } else { "arguments" };
+                        let previous = string(self.output[idx].get(arg));
+                        self.output[idx][arg] = json!(format!("{previous}{text}"));
                         let kind = if custom {
                             "response.custom_tool_call_input.delta"
                         } else {
                             "response.function_call_arguments.delta"
                         };
-                        self.emit(json!({"type":kind, "output_index":index, "item_id":self.output[index]["id"], "delta":text}), &mut out);
+                        self.emit(
+                            json!({"type":kind, "output_index":idx, "item_id":self.output[idx]["id"], "delta":text}),
+                            &mut out,
+                        );
                     }
                 }
             }
             if let Some(finish) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.finish_reason = Some(finish.into());
             }
-            // Translation has one choice, even when an upstream ignored n=1.
         }
         Ok(out)
     }
@@ -282,6 +377,13 @@ impl ChatToResponses {
         let Some(reason) = self.finish_reason.clone() else {
             return Err(invalid(CC, "stream ended before completion"));
         };
+        if self
+            .tools
+            .values()
+            .any(|tool| tool.name.is_empty() || tool.output_index.is_none())
+        {
+            return Err(invalid(CC, "incomplete tool identity"));
+        }
         let mut out = Vec::new();
         for index in 0..self.output.len() {
             let mut item = self.output[index].clone();
@@ -326,15 +428,37 @@ impl ChatToResponses {
                 &mut out,
             );
         }
-        let incomplete = matches!(reason.as_str(), "length" | "content_filter");
+        let incomplete = matches!(
+            reason.as_str(),
+            "length" | "content_filter" | "content-filter"
+        );
         let mut response = json!({"id":self.id, "object":"response", "model":self.model, "created_at":self.created, "status":if incomplete { "incomplete" } else { "completed" }, "output":self.output, "usage":usage(self.usage.wire(), RS)});
         if incomplete {
             response["incomplete_details"] = json!({"reason":if reason == "length" { "max_output_tokens" } else { "content_filter" }});
         }
-        self.emit(json!({"type":if incomplete { "response.incomplete" } else { "response.completed" }, "response":response}), &mut out);
+        self.emit(
+            json!({"type":if incomplete { "response.incomplete" } else { "response.completed" }, "response":response}),
+            &mut out,
+        );
         self.done = true;
         Ok(out)
     }
+}
+
+#[derive(Clone, Copy)]
+struct PartSpec<'a> {
+    namespace: &'a str,
+    part: u64,
+    wire_field: &'a str,
+    separate: bool,
+}
+
+struct ToolState {
+    tool_index: usize,
+    custom: bool,
+    emitted_id: bool,
+    emitted_name: bool,
+    fallback_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -342,7 +466,8 @@ pub(crate) struct ResponsesToChat {
     id: String,
     model: Value,
     created: Value,
-    tools: HashMap<u64, (usize, bool)>,
+    tools: BTreeMap<u64, ToolState>,
+    used_tool_ids: HashSet<String>,
     emitted: HashMap<(u64, String), String>,
     done: bool,
 }
@@ -356,8 +481,6 @@ impl ResponsesToChat {
         chunk(value)
     }
 
-    // Snapshots may complete a partial delta sequence. Only append the unseen
-    // suffix; a different prefix cannot be repaired after bytes were delivered.
     fn tail(&self, key: &(u64, String), snapshot: &str) -> Result<String, ConversionError> {
         let previous = self.emitted.get(key).map(String::as_str).unwrap_or("");
         if let Some(tail) = snapshot.strip_prefix(previous) {
@@ -371,22 +494,59 @@ impl ResponsesToChat {
             "output snapshot conflicts with delivered deltas",
         ))
     }
-    fn text_snapshot(
+
+    fn has_prior_part(&self, index: u64, namespace: &str, current_key: &str) -> bool {
+        let prefix = format!("{namespace}:");
+        self.emitted.iter().any(|((idx, k), v)| {
+            *idx == index && k != current_key && k.starts_with(&prefix) && !v.is_empty()
+        })
+    }
+
+    fn emit_delta_for_part(
         &mut self,
         index: u64,
-        part: u64,
-        field: &str,
+        spec: PartSpec<'_>,
+        delta_text: &str,
+        out: &mut Vec<String>,
+    ) {
+        if delta_text.is_empty() {
+            return;
+        }
+        let track_key = format!("{}:{}", spec.namespace, spec.part);
+        let is_first_for_part = self
+            .emitted
+            .get(&(index, track_key.clone()))
+            .is_none_or(String::is_empty);
+        let prepend_sep = spec.separate
+            && is_first_for_part
+            && self.has_prior_part(index, spec.namespace, &track_key);
+        self.emitted
+            .entry((index, track_key))
+            .or_default()
+            .push_str(delta_text);
+        let wire_text = if prepend_sep {
+            format!("\n\n{delta_text}")
+        } else {
+            delta_text.to_owned()
+        };
+        out.push(self.chunk(json!({spec.wire_field: wire_text}), Value::Null, None));
+    }
+
+    fn emit_snapshot_for_part(
+        &mut self,
+        index: u64,
+        spec: PartSpec<'_>,
         text: &str,
         out: &mut Vec<String>,
     ) -> Result<(), ConversionError> {
-        let key = (index, format!("{field}:{part}"));
-        let tail = self.tail(&key, text)?;
+        let track_key = format!("{}:{}", spec.namespace, spec.part);
+        let tail = self.tail(&(index, track_key), text)?;
         if !tail.is_empty() {
-            self.emitted.entry(key).or_default().push_str(&tail);
-            out.push(self.chunk(json!({field:tail}), Value::Null, None));
+            self.emit_delta_for_part(index, spec, &tail, out);
         }
         Ok(())
     }
+
     fn content_snapshot(
         &mut self,
         index: u64,
@@ -394,34 +554,126 @@ impl ResponsesToChat {
         part: &Value,
         out: &mut Vec<String>,
     ) -> Result<(), ConversionError> {
-        let (field, key) = match string(part.get("type")) {
-            "output_text" => ("content", "text"),
-            "refusal" => ("refusal", "refusal"),
-            "summary_text" => ("reasoning_content", "text"),
+        let (namespace, wire_field, key, separate) = match string(part.get("type")) {
+            "output_text" => ("output_text", "content", "text", false),
+            "refusal" => ("refusal", "refusal", "refusal", false),
+            "summary_text" => ("summary_text", "reasoning_content", "text", true),
+            "reasoning_text" => ("reasoning_text", "reasoning_content", "text", true),
             _ => return Err(invalid(RS, "unsupported streamed content part")),
         };
-        self.text_snapshot(index, part_index, field, string(part.get(key)), out)
+        self.emit_snapshot_for_part(
+            index,
+            PartSpec {
+                namespace,
+                part: part_index,
+                wire_field,
+                separate,
+            },
+            string(part.get(key)),
+            out,
+        )
     }
+
     fn item(
         &mut self,
         index: u64,
         item: &Value,
+        is_final: bool,
         out: &mut Vec<String>,
     ) -> Result<(), ConversionError> {
         match string(item.get("type")) {
             "function_call" | "custom_tool_call" => {
                 let custom = item["type"] == "custom_tool_call";
-                let tool_index = self.tools.len();
-                if let std::collections::hash_map::Entry::Vacant(slot) = self.tools.entry(index) {
-                    slot.insert((tool_index, custom));
-                    let mut call = call_to_chat(item)?;
-                    call["index"] = json!(tool_index);
-                    let field = if custom { "custom" } else { "function" };
-                    call[field][if custom { "input" } else { "arguments" }] = json!("");
+                let field = if custom { "custom" } else { "function" };
+                let arg_key = if custom { "input" } else { "arguments" };
+                let explicit_call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let fallback_item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let name = string(item.get("name"));
+
+                if !self.tools.contains_key(&index) {
+                    let tool_index = self.tools.len();
+                    let resolved_id = if explicit_call_id.is_some() || is_final {
+                        Some(crate::claim_unique_tool_id(
+                            &mut self.used_tool_ids,
+                            explicit_call_id.or(fallback_item_id),
+                            "call_conv_",
+                            tool_index,
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut call = json!({
+                        "index": tool_index,
+                        "type": if custom { "custom" } else { "function" },
+                        field: { arg_key: "" },
+                    });
+                    if let Some(id) = &resolved_id {
+                        call["id"] = json!(id);
+                    }
+                    if !name.is_empty() {
+                        call[field]["name"] = json!(name);
+                    }
+                    self.tools.insert(
+                        index,
+                        ToolState {
+                            tool_index,
+                            custom,
+                            emitted_id: resolved_id.is_some(),
+                            emitted_name: !name.is_empty(),
+                            fallback_id: fallback_item_id.map(str::to_owned),
+                        },
+                    );
                     out.push(self.chunk(json!({"tool_calls":[call]}), Value::Null, None));
+                } else {
+                    let mut update_chunk = None;
+                    if let Some(state) = self.tools.get_mut(&index) {
+                        if state.fallback_id.is_none() {
+                            state.fallback_id = fallback_item_id.map(str::to_owned);
+                        }
+                        let new_id =
+                            if !state.emitted_id && (explicit_call_id.is_some() || is_final) {
+                                state.emitted_id = true;
+                                Some(crate::claim_unique_tool_id(
+                                    &mut self.used_tool_ids,
+                                    explicit_call_id.or(state.fallback_id.as_deref()),
+                                    "call_conv_",
+                                    state.tool_index,
+                                ))
+                            } else {
+                                None
+                            };
+                        let new_name = if !state.emitted_name && !name.is_empty() {
+                            state.emitted_name = true;
+                            Some(name.to_owned())
+                        } else {
+                            None
+                        };
+                        if new_id.is_some() || new_name.is_some() {
+                            let mut delta_call = json!({"index": state.tool_index});
+                            if let Some(id) = new_id {
+                                delta_call["id"] = json!(id);
+                            }
+                            if let Some(n) = new_name {
+                                delta_call[field] = json!({"name": n});
+                            }
+                            update_chunk = Some(delta_call);
+                        }
+                    }
+                    if let Some(delta_call) = update_chunk {
+                        out.push(self.chunk(
+                            json!({"tool_calls": [delta_call]}),
+                            Value::Null,
+                            None,
+                        ));
+                    }
                 }
-                let field = if custom { "input" } else { "arguments" };
-                let tail = self.tail(&(index, field.into()), string(item.get(field)))?;
+                let tail = self.tail(&(index, arg_key.into()), string(item.get(arg_key)))?;
                 self.tool_delta(index, &tail, out)?;
             }
             "message" => {
@@ -432,15 +684,48 @@ impl ResponsesToChat {
                 }
             }
             "reasoning" => {
-                if let Some(parts) = item.get("summary").and_then(Value::as_array) {
-                    for (part_index, part) in parts.iter().enumerate() {
-                        self.text_snapshot(
-                            index,
-                            part_index as u64,
-                            "reasoning_content",
-                            string(part.get("text")),
-                            out,
-                        )?;
+                let summary_parts = item.get("summary").and_then(Value::as_array);
+                let has_summary_text = summary_parts
+                    .is_some_and(|parts| parts.iter().any(|p| !string(p.get("text")).is_empty()));
+                let emitted_summary = self.emitted.iter().any(|((idx, k), v)| {
+                    *idx == index && k.starts_with("summary_text:") && !v.is_empty()
+                });
+                let emitted_reasoning = self.emitted.iter().any(|((idx, k), v)| {
+                    *idx == index && k.starts_with("reasoning_text:") && !v.is_empty()
+                });
+                if has_summary_text {
+                    if !emitted_reasoning || emitted_summary {
+                        for (part_index, part) in summary_parts.unwrap().iter().enumerate() {
+                            self.emit_snapshot_for_part(
+                                index,
+                                PartSpec {
+                                    namespace: "summary_text",
+                                    part: part_index as u64,
+                                    wire_field: "reasoning_content",
+                                    separate: true,
+                                },
+                                string(part.get("text")),
+                                out,
+                            )?;
+                        }
+                    }
+                } else if !emitted_summary {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for (part_index, part) in parts.iter().enumerate() {
+                            if string(part.get("type")) == "reasoning_text" {
+                                self.emit_snapshot_for_part(
+                                    index,
+                                    PartSpec {
+                                        namespace: "reasoning_text",
+                                        part: part_index as u64,
+                                        wire_field: "reasoning_content",
+                                        separate: true,
+                                    },
+                                    string(part.get("text")),
+                                    out,
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -461,7 +746,7 @@ impl ResponsesToChat {
         let (tool_index, custom) = self
             .tools
             .get(&index)
-            .copied()
+            .map(|s| (s.tool_index, s.custom))
             .ok_or_else(|| invalid(RS, "tool arguments arrived before the tool identity"))?;
         let field = if custom { "custom" } else { "function" };
         let arg = if custom { "input" } else { "arguments" };
@@ -475,6 +760,29 @@ impl ResponsesToChat {
             None,
         ));
         Ok(())
+    }
+
+    fn flush_missing_tool_ids(&mut self, out: &mut Vec<String>) {
+        let mut pending = Vec::new();
+        for state in self.tools.values_mut() {
+            if !state.emitted_id {
+                state.emitted_id = true;
+                let id = crate::claim_unique_tool_id(
+                    &mut self.used_tool_ids,
+                    state.fallback_id.as_deref(),
+                    "call_conv_",
+                    state.tool_index,
+                );
+                pending.push((state.tool_index, id));
+            }
+        }
+        for (tool_index, id) in pending {
+            out.push(self.chunk(
+                json!({"tool_calls": [{"index": tool_index, "id": id}]}),
+                Value::Null,
+                None,
+            ));
+        }
     }
 
     pub(crate) fn push(&mut self, raw: &str) -> Result<Vec<String>, ConversionError> {
@@ -509,39 +817,49 @@ impl ResponsesToChat {
             }
         }
         let index = crate::number(payload.get("output_index"));
-        match string(payload.get("type")) {
-            "response.output_item.added" | "response.output_item.done" => {
-                self.item(index, &payload["item"], &mut out)?
-            }
+        let kind = string(payload.get("type"));
+        match kind {
+            "response.output_item.added" => self.item(index, &payload["item"], false, &mut out)?,
+            "response.output_item.done" => self.item(index, &payload["item"], true, &mut out)?,
             "response.output_text.delta"
             | "response.refusal.delta"
-            | "response.reasoning_summary_text.delta" => {
-                if string(payload.get("delta")).is_empty() {
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning.delta" => {
+                let delta = string(payload.get("delta"));
+                if delta.is_empty() {
                     return Ok(out);
                 }
-                let kind = string(payload.get("type"));
-                let field = if kind == "response.output_text.delta" {
-                    "content"
-                } else if kind == "response.refusal.delta" {
-                    "refusal"
-                } else {
-                    "reasoning_content"
+                let (namespace, wire_field, part_field, separate) = match kind {
+                    "response.output_text.delta" => {
+                        ("output_text", "content", "content_index", false)
+                    }
+                    "response.refusal.delta" => ("refusal", "refusal", "content_index", false),
+                    "response.reasoning_text.delta" | "response.reasoning.delta" => {
+                        ("reasoning_text", "reasoning_content", "content_index", true)
+                    }
+                    _ => ("summary_text", "reasoning_content", "summary_index", true),
                 };
-                let part = crate::number(payload.get(if field == "reasoning_content" {
-                    "summary_index"
-                } else {
-                    "content_index"
-                }));
-                self.emitted
-                    .entry((index, format!("{field}:{part}")))
-                    .or_default()
-                    .push_str(string(payload.get("delta")));
-                out.push(self.chunk(json!({field:payload["delta"]}), Value::Null, None));
+                self.emit_delta_for_part(
+                    index,
+                    PartSpec {
+                        namespace,
+                        part: crate::number(payload.get(part_field)),
+                        wire_field,
+                        separate,
+                    },
+                    delta,
+                    &mut out,
+                );
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 self.tool_delta(index, string(payload.get("delta")), &mut out)?
             }
-            "response.content_part.added" | "response.content_part.done" => {
+            "response.content_part.added"
+            | "response.content_part.done"
+            | "response.reasoning_part.added"
+            | "response.reasoning_part.done" => {
                 self.content_snapshot(
                     index,
                     crate::number(payload.get("content_index")),
@@ -550,34 +868,58 @@ impl ResponsesToChat {
                 )?;
             }
             "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
-                self.text_snapshot(
+                self.emit_snapshot_for_part(
                     index,
-                    crate::number(payload.get("summary_index")),
-                    "reasoning_content",
+                    PartSpec {
+                        namespace: "summary_text",
+                        part: crate::number(payload.get("summary_index")),
+                        wire_field: "reasoning_content",
+                        separate: true,
+                    },
                     string(payload["part"].get("text")),
                     &mut out,
                 )?;
             }
             "response.output_text.done"
             | "response.refusal.done"
-            | "response.reasoning_summary_text.done" => {
-                let (field, key, part) = match string(payload.get("type")) {
-                    "response.refusal.done" => ("refusal", "refusal", "content_index"),
-                    "response.reasoning_summary_text.done" => {
-                        ("reasoning_content", "text", "summary_index")
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning.done" => {
+                let (namespace, wire_field, key, part_field, separate) = match kind {
+                    "response.refusal.done" => {
+                        ("refusal", "refusal", "refusal", "content_index", false)
                     }
-                    _ => ("content", "text", "content_index"),
+                    "response.reasoning_summary_text.done" | "response.reasoning_summary.done" => (
+                        "summary_text",
+                        "reasoning_content",
+                        "text",
+                        "summary_index",
+                        true,
+                    ),
+                    "response.reasoning_text.done" | "response.reasoning.done" => (
+                        "reasoning_text",
+                        "reasoning_content",
+                        "text",
+                        "content_index",
+                        true,
+                    ),
+                    _ => ("output_text", "content", "text", "content_index", false),
                 };
-                self.text_snapshot(
+                self.emit_snapshot_for_part(
                     index,
-                    crate::number(payload.get(part)),
-                    field,
+                    PartSpec {
+                        namespace,
+                        part: crate::number(payload.get(part_field)),
+                        wire_field,
+                        separate,
+                    },
                     string(payload.get(key)),
                     &mut out,
                 )?;
             }
             "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
-                let field = if payload["type"] == "response.custom_tool_call_input.done" {
+                let field = if kind == "response.custom_tool_call_input.done" {
                     "input"
                 } else {
                     "arguments"
@@ -588,14 +930,17 @@ impl ResponsesToChat {
             "response.completed" | "response.incomplete" => {
                 let response = &payload["response"];
                 if let Some(items) = response.get("output").and_then(Value::as_array) {
-                    for (index, item) in items.iter().enumerate() {
-                        self.item(index as u64, item, &mut out)?;
+                    for (idx, item) in items.iter().enumerate() {
+                        self.item(idx as u64, item, true, &mut out)?;
                     }
                 }
-                let finish = if response["status"] == "incomplete"
-                    || payload["type"] == "response.incomplete"
+                self.flush_missing_tool_ids(&mut out);
+                let finish = if response["status"] == "incomplete" || kind == "response.incomplete"
                 {
-                    if response["incomplete_details"]["reason"] == "content_filter" {
+                    if matches!(
+                        response["incomplete_details"]["reason"].as_str(),
+                        Some("content_filter" | "content-filter")
+                    ) {
                         "content_filter"
                     } else {
                         "length"

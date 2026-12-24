@@ -54,4 +54,4 @@ Unknown/custom providers retain cached favicon and initials fallbacks.
 Asset provenance is in `packages/ui/src/assets/provider-icons/SOURCES.md` and
 `LICENSE-LOBE-ICONS`. Regression coverage checks every subscription catalog ID,
 custom account titles, valid asset roots/clipping references, picker cards and installed-CLI connection views. Desktop
-layout validation uses the Tauri minimum window, 960×640.
+layout validation uses the native GPUI minimum window, 960×640.

@@ -35,6 +35,46 @@ fn arguments(value: Option<&Value>) -> Value {
     }
 }
 
+fn rs_input_image(part: &Value) -> Option<(&str, Option<&Value>)> {
+    match part.get("image_url")? {
+        Value::String(url) if !url.is_empty() => {
+            Some((url.as_str(), part.get("detail").filter(|v| !v.is_null())))
+        }
+        Value::Object(obj) => {
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let detail = part
+                .get("detail")
+                .filter(|v| !v.is_null())
+                .or_else(|| obj.get("detail").filter(|v| !v.is_null()));
+            Some((url, detail))
+        }
+        _ => None,
+    }
+}
+
+fn cc_image_url(part: &Value) -> Option<(&str, Option<&Value>)> {
+    match part.get("image_url")? {
+        Value::String(url) if !url.is_empty() => {
+            Some((url.as_str(), part.get("detail").filter(|v| !v.is_null())))
+        }
+        Value::Object(obj) => {
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let detail = obj
+                .get("detail")
+                .filter(|v| !v.is_null())
+                .or_else(|| part.get("detail").filter(|v| !v.is_null()));
+            Some((url, detail))
+        }
+        _ => None,
+    }
+}
+
 fn content(value: &Value, to: ProxyProtocol, assistant: bool) -> Result<Value, ConversionError> {
     if value.is_string() || value.is_null() {
         return Ok(value.clone());
@@ -46,28 +86,44 @@ fn content(value: &Value, to: ProxyProtocol, assistant: bool) -> Result<Value, C
     for part in parts {
         out.push(match (to, string(part.get("type"))) {
             (RS, "text") => json!({"type": if assistant { "output_text" } else { "input_text" }, "text": part["text"]}),
-            (RS, "image_url") => {
-                let mut image = json!({"type":"input_image", "image_url":part["image_url"]["url"]});
-                if let Some(detail) = part.pointer("/image_url/detail") { image["detail"] = detail.clone(); }
+            (RS, "image_url") if cc_image_url(part).is_some() => {
+                let (url, detail) = cc_image_url(part).unwrap();
+                let mut image = json!({"type":"input_image", "image_url":url});
+                if let Some(detail) = detail { image["detail"] = detail.clone(); }
                 image
             }
             (RS, "file") => {
-                let mut file = part.get("file").cloned().unwrap_or(json!({}));
+                let mut file = if let Some(inner) = part.get("file") {
+                    inner.clone()
+                } else if part.get("file_data").is_some() || part.get("file_id").is_some() {
+                    part.clone()
+                } else {
+                    json!({})
+                };
                 object(&file, CC)?;
                 file["type"] = json!("input_file");
                 file
             }
             (CC, "refusal") => json!({"type":"text", "text":part["refusal"]}),
             (CC, "input_text" | "output_text") => json!({"type":"text", "text":part["text"]}),
-            (CC, "input_image") if part.get("image_url").is_some() => {
-                let mut image = json!({"type":"image_url", "image_url":{"url":part["image_url"]}});
-                if let Some(detail) = part.get("detail") { image["image_url"]["detail"] = detail.clone(); }
+            (CC, "input_image") if rs_input_image(part).is_some() => {
+                let (url, detail) = rs_input_image(part).unwrap();
+                let mut image = json!({"type":"image_url", "image_url":{"url":url}});
+                if let Some(detail) = detail { image["image_url"]["detail"] = detail.clone(); }
                 image
             }
             (CC, "input_file") => {
-                let mut file = part.clone();
-                file.as_object_mut().unwrap().remove("type");
-                json!({"type":"file", "file":file})
+                if let Some(inner) = part
+                    .get("file")
+                    .filter(|v| v.is_object())
+                    .filter(|_| part.get("file_data").is_none() && part.get("file_id").is_none())
+                {
+                    json!({"type":"file", "file":inner})
+                } else {
+                    let mut file = part.clone();
+                    file.as_object_mut().unwrap().remove("type");
+                    json!({"type":"file", "file":file})
+                }
             }
             (_, kind) => return Err(unsupported(if to == CC { RS } else { CC }, to, format!("content type {kind}"))),
         });
@@ -132,10 +188,11 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
             .get("messages")
             .and_then(Value::as_array)
             .ok_or_else(|| invalid(CC, "missing messages array"))?;
-        for message in input {
+        let mut tool_ids = crate::ToolIdTracker::default();
+        for (turn_index, message) in input.iter().enumerate() {
             let role = string(message.get("role"));
             match role {
-                "tool" => messages.push(json!({"type":"function_call_output", "call_id":message["tool_call_id"], "output":content(&message["content"], RS, false)?})),
+                "tool" => messages.push(json!({"type":"function_call_output", "call_id":tool_ids.resolve_output(message.get("tool_call_id")), "output":content(&message["content"], RS, false)?})),
                 "system" | "developer" | "user" | "assistant" => {
                     let reasoning=crate::reasoning::chat_reasoning(message);
                     if !reasoning.is_empty() {messages.push(json!({"type":"reasoning","summary":[{"type":"summary_text","text":reasoning}]}));}
@@ -155,7 +212,9 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
                         messages.push(json!({"type":"message", "role":role, "content":body}));
                     }
                     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-                        for call in calls { messages.push(call_to_responses(call)?); }
+                        for (call_index, call) in calls.iter().enumerate() {
+                            messages.push(call_to_responses(call, turn_index, call_index, &mut tool_ids)?);
+                        }
                     }
                 }
                 _ => return Err(invalid(CC, format!("unsupported message role: {role}"))),
@@ -198,9 +257,19 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
             Some(Value::Array(items)) => {
                 let mut reasoning = String::new();
                 let mut tool_images = Vec::new();
+                let mut tool_ids = crate::ToolIdTracker::default();
+                let mut turn_index = 0usize;
+                let mut call_index = 0usize;
+                let mut in_call_turn = false;
                 for item in items {
+                    let item_kind = string(item.get("type"));
+                    if !matches!(item_kind, "function_call" | "custom_tool_call") && in_call_turn {
+                        turn_index += 1;
+                        call_index = 0;
+                        in_call_turn = false;
+                    }
                     if !matches!(
-                        string(item.get("type")),
+                        item_kind,
                         "function_call_output" | "custom_tool_call_output"
                     ) && !tool_images.is_empty()
                     {
@@ -208,7 +277,7 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
                             json!({"role":"user","content":std::mem::take(&mut tool_images)}),
                         );
                     }
-                    match string(item.get("type")) {
+                    match item_kind {
                         "message" | "" if item.get("role").is_some() => {
                             let mut message = json!({"role":item["role"], "content":content(&item["content"], CC, item["role"] == "assistant")?});
                             if item["role"] == "assistant" && !reasoning.is_empty() {
@@ -216,9 +285,14 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
                                     json!(std::mem::take(&mut reasoning));
                             }
                             messages.push(message);
+                            if item["role"] != "assistant" {
+                                turn_index += 1;
+                            }
                         }
                         "function_call" | "custom_tool_call" => {
-                            let call = call_to_chat(item)?;
+                            in_call_turn = true;
+                            let call = call_to_chat(item, turn_index, call_index, &mut tool_ids)?;
+                            call_index += 1;
                             let append = messages
                                 .last_mut()
                                 .filter(|m| m["role"] == "assistant" && reasoning.is_empty());
@@ -253,13 +327,15 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
                                 }
                                 _ => return Err(invalid(RS, "invalid tool output")),
                             };
-                            messages.push(json!({"role":"tool", "tool_call_id":item["call_id"], "content":text}));
+                            messages.push(json!({"role":"tool", "tool_call_id":tool_ids.resolve_output(item.get("call_id")), "content":text}));
                         }
                         "reasoning" => {
-                            if let Some(parts) = item.get("summary").and_then(Value::as_array) {
-                                for part in parts {
-                                    reasoning.push_str(string(part.get("text")));
+                            let text = crate::reasoning::responses_reasoning(item);
+                            if !text.is_empty() {
+                                if !reasoning.is_empty() {
+                                    reasoning.push_str("\n\n");
                                 }
+                                reasoning.push_str(&text);
                             }
                         }
                         kind => return Err(unsupported(RS, CC, format!("input item {kind}"))),
@@ -324,13 +400,14 @@ pub(crate) fn request(from: ProxyProtocol, payload: Value) -> Result<Value, Conv
     Ok(Value::Object(out))
 }
 
-fn call_to_responses(call: &Value) -> Result<Value, ConversionError> {
-    let id = call
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("call_{}", stream::unique_id()));
+fn call_to_responses(
+    call: &Value,
+    turn_index: usize,
+    call_index: usize,
+    tool_ids: &mut crate::ToolIdTracker,
+) -> Result<Value, ConversionError> {
+    let prefix = format!("call_conv_{turn_index}_");
+    let id = tool_ids.claim_call(call.get("id").and_then(Value::as_str), &prefix, call_index);
     match string(call.get("type")) {
         "function" | "" => Ok(
             json!({"type":"function_call", "call_id":id, "name":call["function"]["name"], "arguments":arguments(call.pointer("/function/arguments"))}),
@@ -342,14 +419,20 @@ fn call_to_responses(call: &Value) -> Result<Value, ConversionError> {
     }
 }
 
-fn call_to_chat(item: &Value) -> Result<Value, ConversionError> {
-    let id = item
-        .get("call_id")
-        .or_else(|| item.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("call_{}", stream::unique_id()));
+fn call_to_chat(
+    item: &Value,
+    turn_index: usize,
+    call_index: usize,
+    tool_ids: &mut crate::ToolIdTracker,
+) -> Result<Value, ConversionError> {
+    let prefix = format!("call_conv_{turn_index}_");
+    let id = tool_ids.claim_call(
+        item.get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str),
+        &prefix,
+        call_index,
+    );
     match string(item.get("type")) {
         "function_call" => Ok(
             json!({"id":id, "type":"function", "function":{"name":item["name"], "arguments":arguments(item.get("arguments"))}}),
@@ -447,15 +530,16 @@ pub(crate) fn response(from: ProxyProtocol, payload: Value) -> Result<Value, Con
             output.push(json!({"type":"message", "id":format!("msg_{id}"), "role":"assistant", "status":"completed", "content":parts}));
         }
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+            let mut tool_ids = crate::ToolIdTracker::default();
             for (index, call) in calls.iter().enumerate() {
-                let mut item = call_to_responses(call)?;
+                let mut item = call_to_responses(call, 0, index, &mut tool_ids)?;
                 item["id"] = json!(format!("fc_{id}_{index}"));
                 item["status"] = json!("completed");
                 output.push(item);
             }
         }
         let reason = string(choice.get("finish_reason"));
-        let incomplete = matches!(reason, "length" | "content_filter");
+        let incomplete = matches!(reason, "length" | "content_filter" | "content-filter");
         let mut response = json!({"id":crate::response::swap_id_prefix(id, "chatcmpl-", "resp_"), "object":"response", "model":payload["model"], "created_at":payload["created"], "status":if incomplete { "incomplete" } else { "completed" }, "output":output, "usage":usage(&payload["usage"], RS)});
         if incomplete {
             response["incomplete_details"] = json!({"reason":if reason == "length" { "max_output_tokens" } else { "content_filter" }});
@@ -470,6 +554,7 @@ pub(crate) fn response(from: ProxyProtocol, payload: Value) -> Result<Value, Con
         let mut reasoning = String::new();
         let mut refusal = String::new();
         let mut calls = Vec::new();
+        let mut tool_ids = crate::ToolIdTracker::default();
         for item in items {
             match string(item.get("type")) {
                 "message" => {
@@ -484,13 +569,18 @@ pub(crate) fn response(from: ProxyProtocol, payload: Value) -> Result<Value, Con
                     }
                 }
                 "reasoning" => {
-                    if let Some(parts) = item.get("summary").and_then(Value::as_array) {
-                        for part in parts {
-                            reasoning.push_str(string(part.get("text")));
+                    let r = crate::reasoning::responses_reasoning(item);
+                    if !r.is_empty() {
+                        if !reasoning.is_empty() {
+                            reasoning.push_str("\n\n");
                         }
+                        reasoning.push_str(&r);
                     }
                 }
-                "function_call" | "custom_tool_call" => calls.push(call_to_chat(item)?),
+                "function_call" | "custom_tool_call" => {
+                    let call_index = calls.len();
+                    calls.push(call_to_chat(item, 0, call_index, &mut tool_ids)?);
+                }
                 _ => return Err(invalid(RS, "unsupported output item")),
             }
         }
@@ -510,7 +600,10 @@ pub(crate) fn response(from: ProxyProtocol, payload: Value) -> Result<Value, Con
             message["tool_calls"] = json!(calls);
         }
         if payload["status"] == "incomplete" {
-            finish = if payload["incomplete_details"]["reason"] == "content_filter" {
+            finish = if matches!(
+                payload["incomplete_details"]["reason"].as_str(),
+                Some("content_filter" | "content-filter")
+            ) {
                 "content_filter"
             } else {
                 "length"
@@ -683,9 +776,30 @@ mod tests {
         assert!(events(&converted)
             .iter()
             .any(|value| value["choices"][0]["delta"]["content"] == "done only"));
-        let first = call_to_responses(&json!({"function":{"name":"f","arguments":{}}})).unwrap();
-        let second = call_to_responses(&json!({"function":{"name":"f","arguments":{}}})).unwrap();
+        let mut tracker = crate::ToolIdTracker::default();
+        let first = call_to_responses(
+            &json!({"function":{"name":"f","arguments":{}}}),
+            0,
+            0,
+            &mut tracker,
+        )
+        .unwrap();
+        let second = call_to_responses(
+            &json!({"function":{"name":"f","arguments":{}}}),
+            0,
+            1,
+            &mut tracker,
+        )
+        .unwrap();
         assert_ne!(first["call_id"], second["call_id"]);
+        let repeated = call_to_responses(
+            &json!({"function":{"name":"f","arguments":{}}}),
+            0,
+            0,
+            &mut crate::ToolIdTracker::default(),
+        )
+        .unwrap();
+        assert_eq!(first["call_id"], repeated["call_id"]);
         assert_eq!(first["arguments"], "{}");
     }
 }

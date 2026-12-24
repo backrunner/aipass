@@ -223,10 +223,14 @@ impl CcToAm {
         self.ensure_started(&mut out);
         self.close_open(&mut out);
         let has_tools = !self.tools.is_empty();
+        let mut used_ids = std::collections::HashSet::new();
         for (cc_index, mut tool) in std::mem::take(&mut self.tools) {
-            if tool.id.is_empty() {
-                tool.id = format!("toolu_conv_{cc_index}");
-            }
+            tool.id = crate::claim_unique_tool_id(
+                &mut used_ids,
+                (!tool.id.is_empty()).then_some(tool.id.as_str()),
+                "toolu_conv_",
+                cc_index as usize,
+            );
             if tool.name.is_empty() {
                 return Err(invalid(CC, "incomplete tool identity"));
             }
@@ -273,6 +277,7 @@ pub(super) struct AmToCc {
     /// AM block index -> assigned CC tool_calls index.
     tool_indices: HashMap<u64, u64>,
     tool_fallbacks: HashMap<u64, String>,
+    used_tool_ids: std::collections::HashSet<String>,
     usage: UsageAccumulator,
     pub(super) done: bool,
 }
@@ -334,10 +339,16 @@ impl AmToCc {
                     self.tool_indices.insert(index, tool_index);
                     self.tool_fallbacks
                         .insert(index, block.get("input").unwrap_or(&json!({})).to_string());
+                    let id = crate::claim_unique_tool_id(
+                        &mut self.used_tool_ids,
+                        block.get("id").and_then(Value::as_str),
+                        "call_conv_",
+                        tool_index as usize,
+                    );
                     out.push(self.chunk(
                         json!({"tool_calls": [{
                             "index": tool_index,
-                            "id": block.get("id").cloned().unwrap_or_else(|| json!(format!("call_conv_{tool_index}"))),
+                            "id": id,
                             "type": "function",
                             "function": {"name": block.get("name").cloned().unwrap_or(Value::Null), "arguments": ""},
                         }]}),

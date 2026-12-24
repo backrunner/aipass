@@ -11,10 +11,14 @@ mod response;
 mod review_followup;
 #[cfg(test)]
 mod review_tests;
+pub mod schema_refs;
 mod stream;
 mod usage;
 
-pub use reasoning::{normalize_claude_thinking, response_item_ciphertexts, thinking_is_bound};
+pub use reasoning::{
+    ensure_enabled_thinking_budget, normalize_claude_thinking, response_item_ciphertexts,
+    thinking_is_bound,
+};
 pub use stream::StreamConverter;
 pub use usage::UsageAccumulator;
 
@@ -187,6 +191,66 @@ pub(crate) fn unsupported(
 
 pub(crate) fn number(value: Option<&Value>) -> u64 {
     value.and_then(Value::as_u64).unwrap_or_default()
+}
+
+pub(crate) fn claim_unique_tool_id(
+    used: &mut std::collections::HashSet<String>,
+    preferred: Option<&str>,
+    fallback_prefix: &str,
+    index: usize,
+) -> String {
+    let base = preferred
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{fallback_prefix}{index}"));
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ToolIdTracker {
+    used: std::collections::HashSet<String>,
+    remapped: std::collections::HashMap<String, std::collections::VecDeque<String>>,
+}
+
+impl ToolIdTracker {
+    pub(crate) fn claim_call(
+        &mut self,
+        preferred: Option<&str>,
+        fallback_prefix: &str,
+        index: usize,
+    ) -> String {
+        let raw = preferred.filter(|s| !s.is_empty());
+        let assigned = claim_unique_tool_id(&mut self.used, raw, fallback_prefix, index);
+        if let Some(orig) = raw {
+            self.remapped
+                .entry(orig.to_owned())
+                .or_default()
+                .push_back(assigned.clone());
+        }
+        assigned
+    }
+
+    pub(crate) fn resolve_output(&mut self, call_id: Option<&Value>) -> Value {
+        let Some(raw) = call_id.and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return call_id.cloned().unwrap_or(Value::Null);
+        };
+        if let Some(queue) = self.remapped.get_mut(raw) {
+            if let Some(mapped) = queue.pop_front() {
+                return Value::String(mapped);
+            }
+        }
+        Value::String(raw.to_owned())
+    }
 }
 
 /// Tool call arguments are a JSON string per spec, but some providers emit

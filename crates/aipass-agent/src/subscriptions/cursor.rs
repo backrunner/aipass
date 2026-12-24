@@ -42,12 +42,48 @@ fn version() -> String {
     }
     format!("cli-{v}")
 }
+fn cursor_timezone() -> String {
+    std::env::var("TZ")
+        .ok()
+        .map(|s| s.trim().trim_start_matches(':').to_owned())
+        .filter(|s| !s.is_empty() && s.contains('/'))
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                std::fs::read_link("/etc/localtime")
+                    .ok()
+                    .and_then(|p| {
+                        let s = p.to_string_lossy().into_owned();
+                        s.split_once("zoneinfo/").map(|(_, tz)| tz.to_owned())
+                    })
+                    .filter(|s| !s.is_empty())
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
+        .unwrap_or_else(|| "UTC".into())
+}
 fn headers(r: RequestBuilder, token: &str) -> RequestBuilder {
     r.bearer_auth(token)
         .header("Connect-Protocol-Version", "1")
+        .header("user-agent", "connect-es/1.6.1")
         .header("x-cursor-client-version", version())
         .header("x-cursor-client-type", "cli")
+        .header("x-cursor-timezone", cursor_timezone())
         .header("x-ghost-mode", "true")
+}
+pub(super) fn run_transport(outbound: Option<&UpstreamProxyConfig>) -> Result<Client> {
+    if outbound.is_some() {
+        return transport(outbound);
+    }
+    Client::builder()
+        .http2_keep_alive_interval(Some(Duration::from_secs(10)))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true)
+        .build()
+        .map_err(|_| "Cursor HTTP/2 transport unavailable".into())
 }
 async fn unary(c: &Context, path: &str, token: &str) -> Result<Value> {
     json_request(headers(c.client.post(format!("{API}/{path}")), token).json(&json!({}))).await
@@ -63,10 +99,82 @@ async fn who(c: &Context, token: &str) -> Result<(String, String)> {
         .unwrap_or(Value::Null);
     Ok((email, s(&plan["planInfo"], "planName").into()))
 }
+fn extract_secret_session_token(raw: &[u8]) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(raw) {
+        let wrapped = crate::subscription_import::reader::PrivateAuth(parsed);
+        return wrapped.0["accessToken"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    (!text.is_empty() && !text.starts_with('{')).then(|| text.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn parse_dpapi_envelope(v: &Value) -> Result<Vec<u8>> {
+    if v["version"].as_u64() != Some(1) {
+        return Err("unsupported Cursor auth.dpapi version".into());
+    }
+    let encoded = v["dpapi"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("Cursor auth.dpapi payload missing")?;
+    STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| "invalid Cursor auth.dpapi base64".into())
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    extern "system" {
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    let len = u32::try_from(cipher.len()).map_err(|_| "invalid Cursor auth.dpapi length")?;
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: len,
+        pbData: cipher.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.pbData.is_null() {
+        return Err("Cursor auth.dpapi could not be unsealed".into());
+    }
+    let plain = unsafe {
+        let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let copied = zeroize::Zeroizing::new(slice.to_vec());
+        for byte in slice.iter_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+        let _ = LocalFree(output.pbData.cast());
+        copied
+    };
+    Ok(plain)
+}
+
 async fn native_token(_c: &Context) -> Result<String> {
+    let sel = native_import::selector(&_c.auth);
     #[cfg(target_os = "macos")]
     {
-        if native_import::selector(&_c.auth) != "file" {
+        if sel != "file" {
             let mut cmd = native_cli::command(std::path::Path::new("/usr/bin/security"), _c);
             cmd.args([
                 "find-generic-password",
@@ -82,8 +190,18 @@ async fn native_token(_c: &Context) -> Result<String> {
                     return Ok(token.into());
                 }
             }
+            if let Ok(Some(secret)) = (aipass_config_writers::native_auth::Resource::Keychain {
+                service: "cursor-credentials".into(),
+                account: "cursor-user".into(),
+            })
+            .read()
+            {
+                if let Some(token) = extract_secret_session_token(&secret) {
+                    return Ok(token);
+                }
+            }
         }
-        if native_import::selector(&_c.auth) == "keychain" {
+        if sel == "keychain" {
             return Err("Cursor secure store unavailable".into());
         }
     }
@@ -100,12 +218,55 @@ async fn native_token(_c: &Context) -> Result<String> {
     let p = native_import::root(&_c.auth)
         .map(|r| r.join("auth.json"))
         .unwrap_or(p);
-    let v = read_json(&p)?;
-    v["accessToken"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "Cursor CLI has no access token".into())
+    let auth_json = if p.exists() {
+        Some(read_json(&p)?)
+    } else {
+        None
+    };
+    if let Some(ref v) = auth_json {
+        if v["signedOut"] == true {
+            return Err("Cursor CLI is signed out".into());
+        }
+        if let Some(token) = v["accessToken"].as_str().filter(|s| !s.is_empty()) {
+            return Ok(token.to_owned());
+        }
+    }
+    let wants_secret_store = sel == "keychain"
+        || (sel != "file"
+            && auth_json
+                .as_ref()
+                .is_none_or(|v| v["storedIn"] == "os-secret-store"));
+    #[cfg(target_os = "linux")]
+    if wants_secret_store {
+        let secret = aipass_config_writers::native_auth::Resource::Keychain {
+            service: "cursor-credentials".into(),
+            account: "cursor-user".into(),
+        }
+        .read()
+        .map_err(|e| e.to_string())?;
+        if let Some(raw) = secret {
+            if let Some(token) = extract_secret_session_token(&raw) {
+                return Ok(token);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if wants_secret_store {
+        let dpapi_path = p.with_file_name("auth.dpapi");
+        if dpapi_path.exists() {
+            let env_val = read_json(&dpapi_path)?;
+            let cipher = parse_dpapi_envelope(&env_val)?;
+            let unsealed = dpapi_unprotect(&cipher)?;
+            if let Some(token) = extract_secret_session_token(&unsealed) {
+                return Ok(token);
+            }
+        }
+    }
+    let _ = wants_secret_store;
+    if auth_json.is_none() {
+        let _ = read_json(&p)?;
+    }
+    Err("Cursor CLI has no access token".into())
 }
 pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
     if method == 1 {
@@ -142,8 +303,6 @@ pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
             c.client
                 .get(format!("{API}/auth/poll"))
                 .query(&[("uuid", state.as_str()), ("verifier", verifier.as_str())])
-                .header("x-cursor-client-version", version())
-                .header("x-cursor-client-type", "cli")
                 .timeout(Duration::from_secs(15)),
         )
         .await;
@@ -532,5 +691,41 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn connect_headers_keepalive_and_secret_store_parsers_match_cursor_agent_2026_12() {
+        let client = run_transport(None).unwrap();
+        let req = headers(
+            client.post("https://api2.cursor.sh/aiserver.v1.DashboardService/GetMe"),
+            "tok",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(req.headers()["user-agent"], "connect-es/1.6.1");
+        assert!(req.headers().contains_key("x-cursor-timezone"));
+        assert!(!req.headers()["x-cursor-timezone"].is_empty());
+
+        let poll = client
+            .get("https://api2.cursor.sh/auth/poll")
+            .query(&[("uuid", "u"), ("verifier", "v")])
+            .build()
+            .unwrap();
+        assert!(!poll.headers().contains_key("x-cursor-client-version"));
+        assert!(!poll.headers().contains_key("x-cursor-client-type"));
+
+        assert_eq!(
+            extract_secret_session_token(br#"{"accessToken":"jwt-1","refreshToken":"r"}"#),
+            Some("jwt-1".into())
+        );
+        assert_eq!(
+            parse_dpapi_envelope(&json!({"version": 1, "dpapi": STANDARD.encode(b"blob")}))
+                .unwrap(),
+            b"blob"
+        );
+        assert!(
+            parse_dpapi_envelope(&json!({"version": 2, "dpapi": STANDARD.encode(b"blob")}))
+                .is_err()
+        );
     }
 }

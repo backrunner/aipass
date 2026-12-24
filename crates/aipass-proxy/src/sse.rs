@@ -1,8 +1,15 @@
 use super::*;
 mod conversion_tracking;
 mod progress;
+mod usage_buffer;
 pub(crate) use conversion_tracking::track_converted_usage_stream;
 pub(crate) use progress::buffered_response_has_output;
+#[cfg(test)]
+pub(crate) use usage_buffer::observe_sse_usage;
+pub(crate) use usage_buffer::{
+    extract_served_model, match_model_pricing, observe_sse_usage_traced, should_adopt_served_model,
+    SseUsageBuffer,
+};
 
 pub(crate) struct PrefetchedSse {
     pub(crate) bytes: Bytes,
@@ -150,6 +157,8 @@ pub(crate) fn sse_event_reports_output(protocol: ProxyProtocol, event: &[u8]) ->
                     | "response.in_progress"
                     | "response.output_item.added"
                     | "response.content_part.added"
+                    | "response.reasoning_summary_part.added"
+                    | "response.reasoning_part.added"
             ) {
                 return false;
             }
@@ -169,10 +178,14 @@ pub(crate) fn sse_event_reports_output(protocol: ProxyProtocol, event: &[u8]) ->
                 let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
                     return false;
                 };
-                delta.get("content").is_some_and(json_value_has_output)
-                    || ["reasoning_content", "reasoning", "refusal", "audio"]
-                        .iter()
-                        .any(|key| delta.get(*key).is_some_and(json_value_has_output))
+                delta.get("content").is_some_and(|v| {
+                    v.as_array().map_or_else(
+                        || json_value_has_output(v),
+                        |parts| parts.iter().any(progress::part_output),
+                    )
+                }) || ["reasoning_content", "reasoning", "refusal", "audio"]
+                    .iter()
+                    .any(|key| delta.get(*key).is_some_and(json_value_has_output))
                     || delta.get("tool_calls").is_some_and(json_value_has_output)
                     || delta
                         .get("function_call")
@@ -189,7 +202,30 @@ pub(crate) fn sse_event_reports_output(protocol: ProxyProtocol, event: &[u8]) ->
                     .is_some_and(|parts| parts.iter().any(progress::part_output)),
                 "message_delta" | "message_stop" | "error" => false,
                 "content_block_start" => progress::part_output(&value["content_block"]),
-                "content_block_delta" => value.get("delta").is_some_and(json_value_has_output),
+                "content_block_delta" => {
+                    let delta = &value["delta"];
+                    let known = matches!(
+                        delta["type"].as_str(),
+                        Some(
+                            "text_delta"
+                                | "input_json_delta"
+                                | "thinking_delta"
+                                | "signature_delta"
+                        )
+                    ) || ["text", "partial_json", "thinking", "signature"]
+                        .iter()
+                        .any(|k| delta.get(*k).is_some());
+                    if known {
+                        ["text", "partial_json", "thinking", "signature"]
+                            .iter()
+                            .any(|k| delta.get(*k).is_some_and(json_value_has_output))
+                    } else {
+                        delta.as_object().is_some_and(|m| {
+                            m.iter()
+                                .any(|(k, v)| k != "type" && json_value_has_output(v))
+                        })
+                    }
+                }
                 _ => true,
             }
         }
@@ -200,7 +236,7 @@ pub(crate) fn json_value_has_output(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
         serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
-        serde_json::Value::String(value) => !value.is_empty(),
+        serde_json::Value::String(value) => !value.trim().is_empty(),
         serde_json::Value::Array(value) => !value.is_empty(),
         serde_json::Value::Object(value) => !value.is_empty(),
     }
@@ -277,7 +313,8 @@ pub(crate) fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
 pub(crate) fn is_upstream_error_payload(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
-        .is_some_and(|value| {
+        .is_some_and(|raw| {
+            let value = rejection::unwrap_single(&raw);
             value.get("error").is_some_and(|error| !error.is_null())
                 || value
                     .get("type")
@@ -540,7 +577,7 @@ where
         protocol,
         store,
         mut record,
-        pricing,
+        mut pricing,
         streaming,
         attempt_started,
         started,
@@ -550,13 +587,13 @@ where
         target_id,
         session_key,
         retry_policy,
-        attempt,
+        mut attempt,
     } = context;
     let mut source = Box::pin(source);
     let (sender, receiver) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
         let mut tail = Vec::new();
-        let mut usage_event_buffer = Vec::new();
+        let mut usage_event_buffer = SseUsageBuffer::default();
         let mut observed_usage = UsageAccumulator::default();
         let mut source_ended = false;
         let mut config_cancelled = false;
@@ -565,6 +602,7 @@ where
         let mut protocol_terminal = false;
         let mut protocol_failed = false;
         let mut response_id = None;
+        let mut served_model = None;
         let mut response_trace = (streaming && protocol == ProxyProtocol::OpenAiResponses)
             .then(diagnostics::protocol::ResponseTrace::default);
         loop {
@@ -593,8 +631,10 @@ where
                     protocol_terminal |= signals.terminal;
                     protocol_failed |= signals.failed;
                     response_id = signals.response_id.or(response_id);
+                    served_model = signals.served_model.or(served_model);
                 } else {
-                    observe_usage_bytes(&mut observed_usage, protocol, chunk);
+                    served_model =
+                        observe_usage_bytes(&mut observed_usage, protocol, chunk).or(served_model);
                 }
                 tail.extend_from_slice(chunk);
                 const USAGE_TAIL_LIMIT: usize = 256 * 1024;
@@ -673,7 +713,22 @@ where
             );
         }
         if !streaming {
-            observe_usage_bytes(&mut observed_usage, protocol, &tail);
+            served_model =
+                observe_usage_bytes(&mut observed_usage, protocol, &tail).or(served_model);
+        }
+        if let Some(served) = served_model {
+            if should_adopt_served_model(record.model.as_deref(), pricing.is_some()) {
+                let resolved = failure_state
+                    .config
+                    .read()
+                    .ok()
+                    .and_then(|cfg| match_model_pricing(&cfg.pricing, &served).cloned());
+                record.model = Some(served.clone());
+                if let Some((ref mut att, _)) = attempt {
+                    att.model = Some(served);
+                }
+                pricing = resolved.or(pricing);
+            }
         }
         let observed_usage = observed_usage.totals(protocol);
         if let Some(trace) = response_trace {
@@ -768,11 +823,16 @@ pub(crate) fn usage_from_wire_bytes(protocol: ProxyProtocol, bytes: &[u8]) -> To
     usage.totals(protocol)
 }
 
-fn observe_usage_bytes(usage: &mut UsageAccumulator, protocol: ProxyProtocol, bytes: &[u8]) {
+fn observe_usage_bytes(
+    usage: &mut UsageAccumulator,
+    protocol: ProxyProtocol,
+    bytes: &[u8],
+) -> Option<String> {
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
         usage.observe(protocol, &value);
-        return;
+        return extract_served_model(&value);
     }
+    let mut model = None;
     let text = String::from_utf8_lossy(bytes);
     for line in text
         .lines()
@@ -781,8 +841,12 @@ fn observe_usage_bytes(usage: &mut UsageAccumulator, protocol: ProxyProtocol, by
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
+        if let Some(found) = extract_served_model(&value) {
+            model = Some(found);
+        }
         usage.observe(protocol, &value);
     }
+    model
 }
 
 pub(crate) fn usage_from_wire_value(
@@ -792,70 +856,4 @@ pub(crate) fn usage_from_wire_value(
     let mut usage = UsageAccumulator::default();
     usage.observe(protocol, value);
     usage.totals(protocol)
-}
-
-#[derive(Default)]
-pub(crate) struct SseSignals {
-    pub(crate) response_id: Option<String>,
-    pub(crate) completed: bool,
-    pub(crate) terminal: bool,
-    pub(crate) failed: bool,
-}
-
-#[cfg(test)]
-pub(crate) fn observe_sse_usage(
-    protocol: ProxyProtocol,
-    buffer: &mut Vec<u8>,
-    chunk: &[u8],
-    usage: &mut UsageAccumulator,
-) -> SseSignals {
-    observe_sse_usage_traced(protocol, buffer, chunk, usage, None)
-}
-
-pub(crate) fn observe_sse_usage_traced(
-    protocol: ProxyProtocol,
-    buffer: &mut Vec<u8>,
-    chunk: &[u8],
-    usage: &mut UsageAccumulator,
-    mut trace: Option<&mut diagnostics::protocol::ResponseTrace>,
-) -> SseSignals {
-    buffer.extend_from_slice(chunk);
-    let mut consumed = 0;
-    let mut signals = SseSignals::default();
-    while let Some(relative_end) = sse_event_boundary_end(&buffer[consumed..]) {
-        let end = consumed + relative_end;
-        let event = &buffer[consumed..end];
-        signals.failed |= sse_event_reports_error(event);
-        signals.completed |= sse_event_reports_completion(protocol, event);
-        signals.terminal |= sse_event_is_terminal(protocol, event);
-        if let Some(data) = sse_event_data(event) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) {
-                if let Some(trace) = trace.as_deref_mut() {
-                    trace.observe(&value);
-                }
-                if protocol == ProxyProtocol::OpenAiResponses {
-                    if let Some(id) = value
-                        .pointer("/response/id")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(normalize_session_affinity_key)
-                    {
-                        signals.response_id = Some(id);
-                    }
-                }
-                usage.observe(protocol, &value);
-            }
-        }
-        consumed = end;
-    }
-    if consumed > 0 {
-        buffer.drain(..consumed);
-    }
-    const USAGE_EVENT_BUFFER_LIMIT: usize = 1024 * 1024;
-    if buffer.len() > USAGE_EVENT_BUFFER_LIMIT {
-        if let Some(trace) = trace {
-            trace.limited();
-        }
-        buffer.clear();
-    }
-    signals
 }

@@ -27,15 +27,41 @@ pub(super) struct Spec {
 }
 pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
     let qwen = &[
+        "auto",
+        "qwen4-max",
+        "qwen4-max-preview",
         "qwen3.8-max",
         "qwen3.8-flash",
         "qwen3.7-max",
         "qwen3.7-plus",
         "qwen3.6-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1017",
+        "deepseek-v4-pro",
+        "deepseek-v4-pro-0813",
+        "deepseek-v4-flash-0731",
+        "glm-5.4",
         "glm-5.3",
         "glm-5.2",
-        "deepseek-v4-pro",
+    ] as &[_];
+    let tencent = &[
+        "hy4",
+        "hy4-flash",
+        "glm-5.4",
+        "glm-5.3-flash",
+        "glm-5.3-flashx",
+        "glm-5.2",
+        "kimi-k3.1-pro",
+        "kimi-k3.1-pro-highspeed",
+        "kimi-k2.7-code",
+        "kimi-k2.7-code-highspeed",
+        "deepseek-v4.1-flash-1017",
         "deepseek-v4.1-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4-pro-0813",
+        "minimax-m3.1-flash",
+        "mimo-v2.6-pro",
+        "mimo-v2.6-flash",
     ] as &[_];
     Ok(match provider {
         "kimi-code-cn" | "kimi-code" => {
@@ -82,6 +108,8 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
                 messages,
                 responses: None,
                 models: &[
+                    "MiniMax-M4",
+                    "MiniMax-M3.1-Flash",
                     "MiniMax-M3.1-Flash-Preview",
                     "MiniMax-M3",
                     "MiniMax-M2.7",
@@ -146,7 +174,7 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
             chat: "https://api.stepfun.com/step_plan/v1",
             messages: "https://api.stepfun.com/step_plan",
             responses: None,
-            models: &["step-5-preview", "step-3.5-flash"],
+            models: &["step-5", "step-5-preview", "step-3.5-flash"],
             live_models: true,
         },
         "stepfun-plan" => Spec {
@@ -154,7 +182,7 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
             chat: "https://api.stepfun.ai/step_plan/v1",
             messages: "https://api.stepfun.ai/step_plan",
             responses: None,
-            models: &["step-5-preview", "step-3.5-flash"],
+            models: &["step-5", "step-5-preview", "step-3.5-flash"],
             live_models: true,
         },
         "qwen-token-plan" => Spec {
@@ -181,7 +209,7 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
                 name: "Bailian Token Plan",
                 chat,
                 messages,
-                responses: None,
+                responses: Some(chat),
                 models: qwen,
                 live_models: true,
             }
@@ -193,12 +221,22 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
             responses: Some("https://ark.cn-beijing.volces.com/api/coding/v3"),
             models: &[
                 "ark-code-latest",
+                "doubao-seed-2.2-turbo",
+                "coze-2.2-turbo",
+                "kimi-k3.2-flash",
+                "doubao-seed-evolving",
                 "doubao-seed-2.1-pro",
+                "doubao-seed-2.1-lite",
+                "doubao-seed-2.0-mini",
+                "glm-5.4",
+                "glm-5.3-flash",
                 "glm-5.3",
+                "deepseek-v4.1-flash-1214",
+                "deepseek-v4.1-flash-economy",
+                "deepseek-v4-flash",
                 "deepseek-v4-pro",
-                "deepseek-v4.1-flash",
-                "kimi-k3",
-                "minimax-m3",
+                "kimi-k3.1-pro",
+                "kimi-k2.8-preview",
             ],
             live_models: false,
         },
@@ -209,29 +247,33 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
             responses: Some("https://ark.cn-beijing.volces.com/api/plan/v3"),
             models: &[
                 "ark-code-latest",
+                "doubao-seed-2.0-mini",
+                "doubao-seed-2.1-lite",
+                "deepseek-v4-flash",
+                "glm-5.3-flash",
+                "doubao-seed-2.2-turbo",
+                "coze-2.2-turbo",
+                "kimi-k3.2-flash",
                 "doubao-seed-2.1-pro",
+                "doubao-seed-evolving",
+                "minimax-m4",
+                "glm-5.4",
                 "glm-5.3",
+                "kimi-k2.8-preview",
                 "deepseek-v4-pro",
-                "deepseek-v4.1-flash",
-                "kimi-k3",
-                "minimax-m3",
+                "kimi-k3.1-pro",
+                "deepseek-v4.1-flash-1214",
+                "deepseek-v4.1-flash-economy",
             ],
             live_models: false,
         },
         "tencent-token-plan" => Spec {
             name: "Tencent Cloud Token Plan",
-            chat: "https://api.lkeap.cloud.tencent.com/plan/v3",
-            messages: "https://api.lkeap.cloud.tencent.com/plan/anthropic",
-            responses: None,
-            models: &[
-                "tc-code-latest",
-                "glm-5.3",
-                "deepseek-v4-pro-202606",
-                "kimi-k3",
-                "minimax-m3",
-                "hy3",
-            ],
-            live_models: false,
+            chat: "https://tokenhub.tencentmaas.com/plan/v3",
+            messages: "https://tokenhub.tencentmaas.com/plan/anthropic",
+            responses: Some("https://tokenhub.tencentmaas.com/plan/v3"),
+            models: tencent,
+            live_models: true,
         },
         "tencent-token-plan-enterprise" => {
             let (chat, messages) = match region {
@@ -252,11 +294,23 @@ pub(super) fn spec(provider: &str, region: &str) -> Result<Spec> {
                 responses: Some(chat),
                 models: &[
                     "auto",
-                    "glm-5.3",
-                    "kimi-k3",
+                    "hy4",
+                    "hy4-flash",
+                    "glm-5.4",
+                    "glm-5.3-flash",
+                    "glm-5.3-flashx",
+                    "glm-5.2",
+                    "kimi-k3.1-pro",
+                    "kimi-k3.1-pro-highspeed",
+                    "kimi-k2.7-code",
+                    "kimi-k2.7-code-highspeed",
+                    "deepseek-v4.1-flash-1017",
                     "deepseek-v4.1-flash",
-                    "minimax-m3",
-                    "hy3",
+                    "deepseek-v4-pro",
+                    "deepseek-v4-pro-0813",
+                    "minimax-m3.1-flash",
+                    "mimo-v2.6-pro",
+                    "mimo-v2.6-flash",
                 ],
                 live_models: false,
             }
@@ -304,6 +358,46 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     }
     Ok(())
 }
+fn ark_plan_image_support(id: &str) -> Option<bool> {
+    match id {
+        "doubao-seed-2.2-turbo"
+        | "coze-2.2-turbo"
+        | "kimi-k3.2-flash"
+        | "doubao-seed-evolving"
+        | "doubao-seed-2.1-pro"
+        | "doubao-seed-2.1-lite"
+        | "doubao-seed-2.0-mini"
+        | "glm-5.4"
+        | "glm-5.3-flash"
+        | "deepseek-v4.1-flash-1214"
+        | "deepseek-v4.1-flash-economy"
+        | "kimi-k3.1-pro"
+        | "kimi-k2.8-preview"
+        | "minimax-m4" => Some(true),
+        "glm-5.3" | "deepseek-v4-flash" | "deepseek-v4-pro" => Some(false),
+        _ => None,
+    }
+}
+
+fn plan_model(provider: &str, id: &str, wire: &str, base: &str) -> Value {
+    let mut m = model(id, id, wire, base, 0, 0);
+    if matches!(provider, "volcengine-coding-plan" | "volcengine-agent-plan") {
+        if let Some(images) = ark_plan_image_support(id) {
+            m["attachment"] = json!(images);
+            m["modalities"] = json!({
+                "input": if images { vec!["text", "image"] } else { vec!["text"] },
+                "output": ["text"]
+            });
+        }
+        if id == "deepseek-v4.1-flash-1214" {
+            m["name"] = json!("DeepSeek V4.1 Flash 1214");
+            m["reasoning"] = json!(true);
+            m["limit"] = json!({"context": 1_048_576, "output": 131_072});
+        }
+    }
+    m
+}
+
 pub(super) async fn models(c: &Context) -> Result<Value> {
     let spec = current(c)?;
     let (wire, base) = if c.provider.starts_with("minimax-m-plan") {
@@ -311,15 +405,18 @@ pub(super) async fn models(c: &Context) -> Result<Value> {
     } else {
         ("chat", spec.chat)
     };
-    let mut out = c
-        .models
-        .as_object()
-        .filter(|m| !m.is_empty())
-        .map(|_| c.models.clone())
-        .unwrap_or_else(|| json!({}));
+    let mut out = if spec.live_models {
+        c.models
+            .as_object()
+            .filter(|m| !m.is_empty())
+            .map(|_| c.models.clone())
+            .unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
     if out.as_object().is_none_or(|m| m.is_empty()) {
         for id in spec.models {
-            out[*id] = model(id, id, wire, base, 0, 0);
+            out[*id] = plan_model(&c.provider, id, wire, base);
         }
     }
     if spec.live_models {
@@ -371,6 +468,8 @@ pub(super) async fn usage(c: &Context) -> Result<Value> {
         format!("{}/usages", spec.chat)
     } else if c.provider.starts_with("minimax-m-plan") {
         format!("{}/token_plan/remains", spec.chat)
+    } else if c.provider == "mimo-plan" {
+        format!("{}/platform/token_plan", spec.chat)
     } else {
         return Ok(json!({"plan":spec.name,"windows":[],"quotaUnavailable":true}));
     };
@@ -378,15 +477,34 @@ pub(super) async fn usage(c: &Context) -> Result<Value> {
         c.client
             .get(url)
             .bearer_auth(c.token()?)
+            .header("Accept", "application/json")
             .header("User-Agent", concat!("AIPass/", env!("CARGO_PKG_VERSION"))),
     )
     .await?;
+    if c.provider == "mimo-plan" {
+        return super::plan_quota::mimo_plan(&value, spec.name);
+    }
     let windows = if c.provider.starts_with("kimi-code") {
         super::plan_quota::kimi(&value)?
     } else {
         super::plan_quota::minimax(&value)?
     };
     Ok(json!({"plan":spec.name,"windows":windows}))
+}
+
+fn prepare_plan_request(provider: &str, wire: &str, body: &mut Value) {
+    if provider.starts_with("stepfun-plan")
+        && wire == "chat"
+        && matches!(
+            body.get("model").and_then(Value::as_str),
+            Some("step-5" | "step-5-preview")
+        )
+        && body.get("reasoning_format").is_none()
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("reasoning_format".into(), json!("deepseek-style"));
+        }
+    }
 }
 
 fn endpoint(spec: &Spec, wire: &str) -> Result<String> {
@@ -401,9 +519,10 @@ fn endpoint(spec: &Spec, wire: &str) -> Result<String> {
         _ => return Err("Unsupported plan API".into()),
     })
 }
-pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<()> {
+pub(super) async fn generate(c: &mut Context, m: &Value, mut body: Value) -> Result<()> {
     let spec = current(c)?;
     let wire = s(m, "wire");
+    prepare_plan_request(&c.provider, wire, &mut body);
     let mut request = c
         .client
         .post(endpoint(&spec, wire)?)
@@ -527,7 +646,14 @@ mod tests {
                 .unwrap()
                 .contains("/api/plan/v3/responses")
         );
-        assert!(endpoint(&spec("tencent-token-plan", "cn").unwrap(), "responses").is_err());
+        assert_eq!(
+            endpoint(&spec("tencent-token-plan", "cn").unwrap(), "responses").unwrap(),
+            "https://tokenhub.tencentmaas.com/plan/v3/responses"
+        );
+        assert_eq!(
+            endpoint(&spec("bailian-token-plan", "cn").unwrap(), "responses").unwrap(),
+            "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/responses"
+        );
         assert_ne!(
             spec("mimo-plan", "cn").unwrap().chat,
             spec("mimo-plan", "sgp").unwrap().chat
@@ -549,5 +675,32 @@ mod tests {
             endpoint(&spec("stepfun-plan-cn", "cn").unwrap(), "anthropic").unwrap(),
             "https://api.stepfun.com/step_plan/v1/messages"
         );
+    }
+    #[test]
+    fn stepfun_reasoning_format_and_volcengine_dec_2026_models_match_vendor_specs() {
+        let mut step = json!({"model": "step-5", "messages": [{"role": "user", "content": "hi"}]});
+        prepare_plan_request("stepfun-plan", "chat", &mut step);
+        assert_eq!(step["reasoning_format"], "deepseek-style");
+
+        let mut explicit = json!({"model": "step-5-preview", "reasoning_format": "custom"});
+        prepare_plan_request("stepfun-plan-cn", "chat", &mut explicit);
+        assert_eq!(explicit["reasoning_format"], "custom");
+
+        let coding = spec("volcengine-coding-plan", "cn").unwrap();
+        let agent = spec("volcengine-agent-plan", "cn").unwrap();
+        assert!(!coding.models.contains(&"minimax-m4"));
+        assert!(agent.models.contains(&"minimax-m4"));
+        assert!(coding.models.contains(&"deepseek-v4.1-flash-1214"));
+        let ds = plan_model(
+            "volcengine-coding-plan",
+            "deepseek-v4.1-flash-1214",
+            "chat",
+            coding.chat,
+        );
+        assert_eq!(ds["attachment"], true);
+        assert_eq!(ds["reasoning"], true);
+        let tencent = spec("tencent-token-plan", "cn").unwrap();
+        assert!(tencent.live_models);
+        assert!(tencent.models.contains(&"hy4"));
     }
 }

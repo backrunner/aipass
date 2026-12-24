@@ -76,15 +76,21 @@ async fn connect_with_headers(
         if let Some(diagnostic) = diagnostic {
             diagnostic.log("http_rejected", Some(status), None);
         }
+        let header_retry = retry_after(response.headers());
+        let copilot_402 = status == StatusCode::PAYMENT_REQUIRED
+            && matches!(
+                target.upstream_kind,
+                UpstreamKind::Copilot | UpstreamKind::CopilotCli
+            );
         // Preserve the issuer's status even when it never completes the error body.
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(HandshakeError::RateLimited(retry_after(response.headers())));
+        if status == StatusCode::TOO_MANY_REQUESTS && header_retry.is_some() {
+            return Err(HandshakeError::RateLimited(header_retry));
         }
-        if matches!(status.as_u16(), 403 | 406 | 451) {
+        if matches!(status.as_u16(), 406 | 451) {
             return Err(HandshakeError::Denied(status));
         }
+        let detail = diagnostics::upstream::read_error(response, target, &[]).await;
         if let Some(diagnostic) = diagnostic {
-            let detail = diagnostics::upstream::read_error(response, target, &[]).await;
             diagnostic.store.log_upstream_error(
                 diagnostic.request_id,
                 diagnostic.route_id,
@@ -93,13 +99,27 @@ async fn connect_with_headers(
                 "websocket",
                 &detail.detail,
             );
-            if detail.denied {
-                return Err(HandshakeError::Denied(if status.is_client_error() {
-                    status
-                } else {
-                    StatusCode::FORBIDDEN
-                }));
-            }
+        }
+        let retry_delay = header_retry.or(detail.retry_after);
+        if copilot_402 {
+            let cooldown = retry_delay.unwrap_or_else(|| {
+                rate_limit::copilot_quota_cooldown(target, &RetryPolicy::default())
+            });
+            return Err(HandshakeError::RateLimited(Some(cooldown)));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || (matches!(status, StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN)
+                && detail.rate_limited)
+            || (retry_delay.is_some() && (status.as_u16() == 529 || detail.overloaded))
+        {
+            return Err(HandshakeError::RateLimited(retry_delay));
+        }
+        if detail.denied {
+            return Err(HandshakeError::Denied(if status.is_client_error() {
+                status
+            } else {
+                StatusCode::FORBIDDEN
+            }));
         }
         return Err(if status.is_client_error() || status.is_server_error() {
             HandshakeError::from_status(status)

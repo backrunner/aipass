@@ -40,6 +40,7 @@ pub(super) fn normalize(
             let p = pool_base(id);
             p == "auto"
                 || p == "default"
+                || p.starts_with("auto-smart")
                 || p.starts_with("composer")
                 || ["grok-4.5", "grok-4.6", "grok-4.7"].contains(&p.as_str())
                 || bucket.contains(&p)
@@ -196,5 +197,20 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("grok-4.7")));
+    }
+    #[test]
+    fn auto_smart_router_modes_belong_to_cursor_models_pool() {
+        let out = normalize(
+            &json!({"planUsage":{"autoPercentUsed":30,"apiPercentUsed":10}}),
+            None,
+            &json!({"auto-smart":{},"auto-smart-cost":{},"cursor-auto-smart-fast":{},"claude-opus":{}}),
+            &json!("Teams"),
+        )
+        .unwrap();
+        let included = out["windows"][0]["models"].as_array().unwrap();
+        for id in ["auto-smart", "auto-smart-cost", "cursor-auto-smart-fast"] {
+            assert!(included.contains(&json!(id)), "{id}");
+        }
+        assert!(!included.contains(&json!("claude-opus")));
     }
 }

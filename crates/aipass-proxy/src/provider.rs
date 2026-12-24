@@ -38,10 +38,12 @@ pub(crate) fn prepare(
         let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
             return Ok(bytes);
         };
-        return if aipass_proxy_conversion::normalize_claude_thinking(
+        let mut changed = aipass_proxy_conversion::normalize_claude_thinking(
             &mut body,
             profile == ProviderProfile::Anthropic,
-        ) {
+        );
+        changed |= aipass_proxy_conversion::ensure_enabled_thinking_budget(&mut body);
+        return if changed {
             Ok(Bytes::from(body.to_string()))
         } else {
             Ok(bytes)

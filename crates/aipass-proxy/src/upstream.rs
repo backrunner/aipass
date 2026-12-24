@@ -230,6 +230,11 @@ pub(crate) fn build_upstream_headers(
 ) -> Result<HeaderMap, String> {
     let incoming_hop_headers = connection_header_names(incoming);
     let anthropic_upstream = protocol == ProxyProtocol::AnthropicMessages;
+    let strip_wildcard_accept = incoming.contains_key(header::ACCEPT)
+        && incoming
+            .get_all(header::ACCEPT)
+            .iter()
+            .all(is_wildcard_only_accept);
     let mut headers = HeaderMap::new();
     for (name, value) in incoming.iter() {
         // Local metadata and product identity never belong on provider traffic.
@@ -239,6 +244,9 @@ pub(crate) fn build_upstream_headers(
         // Anthropic-specific headers are meaningless (and leaking them is
         // confusing) to an OpenAI-wire upstream after conversion.
         if !anthropic_upstream && (name == "anthropic-version" || name == ANTHROPIC_BETA_HEADER) {
+            continue;
+        }
+        if name == header::ACCEPT && strip_wildcard_accept {
             continue;
         }
         if !is_hop_header(name)
@@ -329,6 +337,24 @@ pub(crate) fn build_upstream_headers(
         );
     }
     Ok(headers)
+}
+
+fn is_wildcard_only_accept(value: &HeaderValue) -> bool {
+    let Ok(text) = value.to_str() else {
+        return false;
+    };
+    let mut saw_any = false;
+    for item in text.split(',') {
+        let media = item.split(';').next().unwrap_or("").trim();
+        if media.is_empty() {
+            continue;
+        }
+        if media != "*/*" {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
 }
 
 pub(crate) fn is_client_identity_header(name: &header::HeaderName) -> bool {

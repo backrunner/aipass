@@ -42,8 +42,10 @@ pub(super) fn ollama(v: &Value) -> Result<Value> {
     if purchased.is_none() && windows.is_empty() {
         return Err("Ollama returned no balance or allowance data".into());
     }
-    Ok(json!({"plan":"Ollama Cloud","windows":windows,
-        "balance":purchased.map(|n|format!("${n:.2}"))}))
+    let balance = purchased
+        .filter(|n| *n > 0.0 || windows.is_empty())
+        .map(|n| format!("${n:.2}"));
+    Ok(json!({"plan":"Ollama Cloud","windows":windows,"balance":balance}))
 }
 
 #[cfg(test)]
@@ -73,6 +75,12 @@ mod tests {
         assert_eq!(out["windows"][0]["aside"], false);
         assert_eq!(out["windows"][1]["used"], 60.0);
         assert!(out["balance"].is_null());
+        let zero_with_windows = ollama(&json!({
+            "included":{"weekly":{"remaining_percent":40,"resets_at":"2026-11-01T00:00:00Z"}},
+            "purchased":{"balance_usd":0}
+        }))
+        .unwrap();
+        assert!(zero_with_windows["balance"].is_null());
         for v in [
             json!({}),
             json!({"included":{"allowance_usd":100}}),

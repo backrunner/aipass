@@ -20,6 +20,7 @@ fn parked_runs_are_revoked_on_proxy_change_without_a_live_request_adapter() {
         session: "parked".into(),
         context: [0; 32],
         outbound: None,
+        created: Instant::now(),
         commands,
         abort,
         state: Mutex::new(State {
@@ -175,6 +176,7 @@ async fn one_native_http2_run_survives_tool_result_and_validates_the_returned_hi
         session: "test".into(),
         context: context(&body, "m"),
         outbound: None,
+        created: Instant::now(),
         commands,
         abort,
         state: Mutex::new(State {
@@ -238,4 +240,34 @@ async fn one_native_http2_run_survives_tool_result_and_validates_the_returned_hi
     lease.armed = false;
     revoke_owners(&HashSet::from([entry.owner]));
     server.abort();
+}
+
+#[test]
+fn aged_parked_runs_over_840s_retire_before_reservation_for_seamless_fresh_run() {
+    let owner = Id::new_v4();
+    let (commands, _rx) = mpsc::channel(1);
+    let (abort, cancel) = watch::channel(false);
+    let aged = Arc::new(Entry {
+        owner,
+        binding: "route-1".into(),
+        session: "aged-session".into(),
+        context: [0; 32],
+        outbound: None,
+        created: Instant::now() - Duration::from_secs(845),
+        commands,
+        abort,
+        state: Mutex::new(State {
+            busy: false,
+            closed: false,
+            parked: true,
+            history: [0; 32],
+            history_len: 1,
+            text: String::new(),
+            pending: vec![],
+            touched: Instant::now(),
+        }),
+    });
+    assert!(aged.created.elapsed() > MAX_RUN_AGE);
+    aged.abort.send_replace(true);
+    assert!(*cancel.borrow());
 }

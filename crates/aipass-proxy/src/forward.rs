@@ -634,7 +634,20 @@ pub(crate) async fn forward_request_inner(
                             last_error = Some(format!("WebSocket request rejected ({status})"));
                             ws_rejection = Some(status);
                             target_attempts = ctx.attempts;
-                            if status != StatusCode::TOO_MANY_REQUESTS
+                            if status == StatusCode::PAYMENT_REQUIRED
+                                && target.upstream_kind.is_copilot()
+                            {
+                                let cooldown = rate_limit::copilot_quota_cooldown(
+                                    &target,
+                                    &route.config.retry,
+                                );
+                                mark_rate_limited(
+                                    &state,
+                                    &target,
+                                    Some(cooldown),
+                                    &route.config.retry,
+                                );
+                            } else if status != StatusCode::TOO_MANY_REQUESTS
                                 && status_affects_circuit(status)
                             {
                                 mark_failure(&state, target.config.id, &route.config.retry);

@@ -64,7 +64,37 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     }
     Ok(())
 }
+fn api_key_wire(key: &str) -> Option<&'static str> {
+    match key {
+        "responses" => Some("responses"),
+        "messages" => Some("anthropic"),
+        "chat-completions" => Some("chat"),
+        "generate-content" => Some("gemini"),
+        _ => None,
+    }
+}
+
 fn wire(row: &Value, known: &Value) -> Option<&'static str> {
+    if let Some(rec) = row["recommended_api"].as_str() {
+        if let Some(w) = api_key_wire(rec) {
+            return Some(w);
+        }
+        if rec == "interactions" && row["api"].get("generate-content").is_some() {
+            return Some("gemini");
+        }
+    }
+    if let Some(apis) = row["api"].as_object().filter(|a| !a.contains_key("npm")) {
+        for key in [
+            "responses",
+            "messages",
+            "chat-completions",
+            "generate-content",
+        ] {
+            if apis.contains_key(key) {
+                return api_key_wire(key);
+            }
+        }
+    }
     let npm = row["provider"]["npm"]
         .as_str()
         .or(row["api"]["npm"].as_str());
@@ -120,6 +150,34 @@ pub(super) async fn models(c: &Context) -> Result<Value> {
     }
     parse_models(&value, &known)
 }
+fn normalize_cost(cost: &Value) -> Option<Value> {
+    let finite = |v: &Value| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+    if cost["input"].is_number() || cost["output"].is_number() {
+        return Some(cost.clone());
+    }
+    let text = cost.get("text")?.as_object()?;
+    let mut out = serde_json::Map::new();
+    if let Some(n) = text.get("input").and_then(|i| finite(&i["price"])) {
+        out.insert("input".into(), json!(n));
+    }
+    if let Some(n) = text.get("output").and_then(|o| finite(&o["price"])) {
+        out.insert("output".into(), json!(n));
+    }
+    if let Some(cache) = text.get("input").and_then(|i| i.get("cache")) {
+        if let Some(n) = finite(&cache["read"]) {
+            out.insert("cache_read".into(), json!(n));
+        }
+        if let Some(n) = finite(&cache["write"]) {
+            out.insert("cache_write".into(), json!(n));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
 fn parse_models(v: &Value, known: &Value) -> Result<Value> {
     let mut out = json!({});
     if v["has_more"] == true || v["data"].as_array().is_some_and(|a| a.len() > 4096) {
@@ -131,6 +189,12 @@ fn parse_models(v: &Value, known: &Value) -> Result<Value> {
         .iter()
         .take(4096)
     {
+        if row
+            .get("type")
+            .is_some_and(|t| !t.is_null() && t.as_str() != Some("chat"))
+        {
+            continue;
+        }
         let id = s(row, "id");
         if id.is_empty() {
             continue;
@@ -138,6 +202,10 @@ fn parse_models(v: &Value, known: &Value) -> Result<Value> {
         let Some(wire) = wire(row, &known[id]) else {
             continue;
         };
+        let row_ctx = row["limit"]["context"]
+            .as_u64()
+            .or(row["context_length"].as_u64());
+        let row_out = row["limit"]["output"].as_u64();
         let mut m = if known[id].is_object() {
             known[id].clone()
         } else {
@@ -146,16 +214,25 @@ fn parse_models(v: &Value, known: &Value) -> Result<Value> {
                 row["name"].as_str().unwrap_or(id),
                 wire,
                 "",
-                row["context_length"].as_u64().unwrap_or(0),
-                0,
+                row_ctx.unwrap_or(0),
+                row_out.unwrap_or(0),
             )
         };
         m["wire"] = json!(wire);
+        if let Some(name) = row["name"].as_str().filter(|s| !s.is_empty()) {
+            m["name"] = json!(name);
+        }
+        if let Some(ctx) = row_ctx.filter(|n| *n > 0) {
+            m["limit"]["context"] = json!(ctx);
+        }
+        if let Some(output) = row_out.filter(|n| *n > 0) {
+            m["limit"]["output"] = json!(output);
+        }
         if row["free"].is_boolean() {
             m["free"] = row["free"].clone();
         }
-        if row["cost"].is_object() {
-            m["cost"] = row["cost"].clone();
+        if let Some(cost) = row.get("cost").and_then(normalize_cost) {
+            m["cost"] = cost;
         }
         out[id] = m;
     }
@@ -326,5 +403,74 @@ mod tests {
             .await
             .unwrap_err()
             .contains("free tier requires OpenCode"));
+    }
+    #[test]
+    fn v2_models_filter_non_chat_map_apis_and_flatten_nested_text_costs() {
+        let feed = json!({
+            "data": [
+                {
+                    "id": "text-embedding-3-large",
+                    "type": "embedding",
+                    "recommended_api": "embeddings"
+                },
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "type": "chat",
+                    "name": "DeepSeek V4.1 Flash 1214",
+                    "recommended_api": "chat-completions",
+                    "api": {"chat-completions": {}},
+                    "limit": {"context": 1_000_000, "output": 384_000},
+                    "cost": {
+                        "text": {
+                            "input": {"price": 0.15, "cache": {"read": 0.003, "write": 0.02}},
+                            "output": {"price": 0.6}
+                        }
+                    }
+                },
+                {
+                    "id": "gemini-4-argon",
+                    "type": "chat",
+                    "recommended_api": "interactions",
+                    "api": {"interactions": {}, "generate-content": {}},
+                    "limit": {"context": 1_048_576, "output": 65_536},
+                    "cost": {
+                        "text": {
+                            "input": {"price": 0.0},
+                            "output": {"price": 0.0}
+                        }
+                    }
+                },
+                {
+                    "id": "claude-opus-5-6",
+                    "type": "chat",
+                    "api": {"messages": {}},
+                    "limit": {"context": 1_000_000, "output": 128_000}
+                }
+            ]
+        });
+        let known = json!({
+            "deepseek-v4.1-flash": {
+                "id": "deepseek-v4.1-flash",
+                "name": "DeepSeek V4.1 Flash",
+                "wire": "chat",
+                "limit": {},
+                "cost": {"input": 0.3, "output": 1.2}
+            }
+        });
+        let out = parse_models(&feed, &known).unwrap();
+        assert!(out.get("text-embedding-3-large").is_none());
+        assert_eq!(out["deepseek-v4.1-flash"]["wire"], "chat");
+        assert_eq!(
+            out["deepseek-v4.1-flash"]["limit"],
+            json!({"context": 1_000_000, "output": 384_000})
+        );
+        assert_eq!(
+            out["deepseek-v4.1-flash"]["cost"],
+            json!({"input": 0.15, "output": 0.6, "cache_read": 0.003, "cache_write": 0.02})
+        );
+        assert!(!super::super::plan_quota::free(&out["deepseek-v4.1-flash"]));
+        assert_eq!(out["gemini-4-argon"]["wire"], "gemini");
+        assert!(super::super::plan_quota::free(&out["gemini-4-argon"]));
+        assert_eq!(out["claude-opus-5-6"]["wire"], "anthropic");
     }
 }

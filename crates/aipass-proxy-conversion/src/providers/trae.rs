@@ -33,6 +33,7 @@ fn finish_reason(value: &Value) -> &'static str {
     }
 }
 
+pub mod agent_v3;
 mod tools;
 use tools::{tool_start, ToolPolicy};
 
@@ -166,7 +167,7 @@ pub fn request(
     if !calls.is_empty() {
         return Err("Trae tool history has unanswered calls".into());
     }
-    let mut request = json!({"messages":messages,"function":function,"config_name":config,"model":config,"stream":true,"session_id":session});
+    let mut request = json!({"messages":messages,"function":function,"config_name":config,"model":config,"stream":true,"session_id":session,"conversation_id":session});
     if !native_model.is_empty() {
         request["model_name"] = json!(native_model);
     }
@@ -204,6 +205,7 @@ pub struct TraeStream {
     usage: Value,
     progress: bool,
     failure: Option<u16>,
+    error_code: Option<i64>,
     policy: ToolPolicy,
     terminal: Option<String>,
 }
@@ -220,9 +222,13 @@ impl TraeStream {
             usage: json!({}),
             progress: false,
             failure: None,
+            error_code: None,
             terminal: None,
             policy: ToolPolicy::from_chat(chat)?,
         })
+    }
+    pub fn error_code(&self) -> Option<i64> {
+        self.error_code
     }
     fn line(&mut self, line: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let line = std::str::from_utf8(line)
@@ -352,13 +358,41 @@ impl TraeStream {
         if event == "error"
             || (event != "output"
                 && v["code"].as_i64().is_some_and(|n| n != 0)
-                && v["message"].is_string())
+                && (v.get("message").is_some()
+                    || v.get("extra").is_some()
+                    || v.get("detail").is_some()
+                    || v.get("error").is_some()))
         {
-            let message = v["message"].as_str().unwrap_or("Trae refused generation");
-            self.failure = Some(match v["code"].as_i64() {
+            let code = v["code"].as_i64();
+            self.error_code = code;
+            let raw_msg = v["message"].as_str().map(str::trim).unwrap_or("");
+            let message = if !raw_msg.is_empty() {
+                raw_msg.to_owned()
+            } else {
+                let extra = v
+                    .get("extra")
+                    .or_else(|| v.get("detail"))
+                    .or_else(|| v.get("error"))
+                    .filter(|e| !e.is_null())
+                    .map(|e| {
+                        e.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| e.to_string())
+                    })
+                    .filter(|s| !s.is_empty() && s != "{}" && s != "\"\"");
+                match (code, extra) {
+                    (Some(c), Some(ex)) => format!("Trae error {c}: {ex}"),
+                    (Some(c), None) => format!("Trae error {c}"),
+                    (None, Some(ex)) => format!("Trae error: {ex}"),
+                    (None, None) => "Trae refused generation".to_owned(),
+                }
+            };
+            self.failure = Some(match code {
                 Some(1001 | 20101 | 401) => 401,
                 Some(4008 | 1005 | 4011) => 429,
-                _ => super::failure_status(message),
+                _ => super::failure_status(&message),
             });
             return Err(message.chars().take(300).collect());
         }
@@ -805,6 +839,7 @@ mod tests {
         );
         assert_eq!(request["function"], "solo_agent");
         assert_eq!(request["session_id"], "session-a");
+        assert_eq!(request["conversation_id"], "session-a");
         let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
         assert!(assistant["content"][0]["text"]
             .as_str()

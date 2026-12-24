@@ -1,7 +1,97 @@
 use super::connect::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
 pub mod models;
 pub mod turn;
+
+const SAFE_ID_MAX: usize = 64;
+const HASHED_ID_CAPACITY: usize = 4096;
+
+fn hashed_ids() -> &'static Mutex<BTreeMap<String, String>> {
+    static IDS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+    IDS.get_or_init(Default::default)
+}
+
+pub fn sanitize_tool_call_id(id: &str) -> String {
+    if !id.is_empty()
+        && id.len() <= SAFE_ID_MAX
+        && !id.starts_with("dv_")
+        && !id.starts_with("dh_")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return id.to_owned();
+    }
+    let b64 = URL_SAFE_NO_PAD.encode(id.as_bytes());
+    if b64.len() + 3 <= SAFE_ID_MAX {
+        return format!("dv_{b64}");
+    }
+    let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(id.as_bytes()));
+    let key = format!("dh_{}", &digest[..24]);
+    if let Ok(mut map) = hashed_ids().lock() {
+        if !map.contains_key(&key) && map.len() >= HASHED_ID_CAPACITY {
+            if let Some(first) = map.keys().next().cloned() {
+                map.remove(&first);
+            }
+        }
+        map.insert(key.clone(), id.to_owned());
+    }
+    key
+}
+
+pub fn restore_tool_call_id(id: &str) -> String {
+    if let Some(b64) = id.strip_prefix("dv_") {
+        if let Ok(bytes) = URL_SAFE_NO_PAD.decode(b64) {
+            if let Ok(raw) = String::from_utf8(bytes) {
+                if !raw.is_empty() && format!("dv_{}", URL_SAFE_NO_PAD.encode(raw.as_bytes())) == id
+                {
+                    return raw;
+                }
+            }
+        }
+        return id.to_owned();
+    }
+    if id.starts_with("dh_") {
+        if let Ok(map) = hashed_ids().lock() {
+            if let Some(raw) = map.get(id) {
+                return raw.clone();
+            }
+        }
+    }
+    id.to_owned()
+}
+
+pub fn connect_error_status(error: &Value) -> u16 {
+    let code = error["code"].as_str().unwrap_or("");
+    let message = error["message"].as_str().unwrap_or("");
+    let low = message.to_ascii_lowercase();
+    let has_quota_word = [
+        "quota",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "throttl",
+        "credit",
+        "balance",
+        "usage limit",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    if code == "resource_exhausted" && low.contains("internal error") && !has_quota_word {
+        if ["too large", "payload", "body size", "entity too large"]
+            .iter()
+            .any(|w| low.contains(w))
+        {
+            return 413;
+        }
+        return 502;
+    }
+    super::failure_status(&error.to_string())
+}
 fn double(id: u32, value: f64) -> Vec<u8> {
     [varint((id as u64) << 3 | 1), value.to_le_bytes().to_vec()].concat()
 }
@@ -123,20 +213,53 @@ pub fn request_with_history(
                 .iter()
                 .position(|c| c["id"] == id)
                 .ok_or("Devin tool result has no unique matching call")?;
-            pending.remove(pos);
-            turns.push(message(4, &text(&m["content"]), &[], id, &[])?);
+            let matched = pending.remove(pos);
+            let native_id = matched["native_id"].as_str().unwrap_or(id);
+            let tool_images: Vec<_> = m["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["type"] == "image_url")
+                .cloned()
+                .collect();
+            let mut tool_text = text(&m["content"]);
+            if tool_text.is_empty() && !tool_images.is_empty() {
+                tool_text = "(no output)".into();
+            }
+            turns.push(message(4, &tool_text, &[], native_id, &tool_images)?);
             continue;
         }
         for call in pending.drain(..) {
+            let native_id = call["native_id"]
+                .as_str()
+                .or_else(|| call["id"].as_str())
+                .unwrap_or("");
             turns.push(message(
                 4,
                 "Tool use was interrupted and did not produce a result.",
                 &[],
-                call["id"].as_str().unwrap_or(""),
+                native_id,
                 &[],
             )?);
         }
-        let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+        let raw_calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+        let captured_turn = steps.contains_key(&index);
+        let mut wire_calls = Vec::with_capacity(raw_calls.len());
+        let mut pending_calls = Vec::with_capacity(raw_calls.len());
+        for call in raw_calls {
+            let orig_id = call["id"].as_str().ok_or("tool call id missing")?;
+            let native_id = if captured_turn || orig_id.starts_with(turn::PREFIX) {
+                orig_id.to_owned()
+            } else {
+                restore_tool_call_id(orig_id)
+            };
+            let mut wire_call = call.clone();
+            wire_call["id"] = json!(native_id);
+            let mut tracked = call;
+            tracked["native_id"] = json!(native_id);
+            wire_calls.push(wire_call);
+            pending_calls.push(tracked);
+        }
         let mut content = text(&m["content"]);
         let images: Vec<_> = m["content"]
             .as_array()
@@ -151,10 +274,10 @@ pub fn request_with_history(
                 content = format!("{instructions}\n\n{content}");
             }
         }
-        if role == "assistant" && content.is_empty() && calls.is_empty() {
+        if role == "assistant" && content.is_empty() && wire_calls.is_empty() {
             continue;
         }
-        for call in &calls {
+        for call in &wire_calls {
             history_tools.insert(
                 call["function"]["name"]
                     .as_str()
@@ -165,12 +288,12 @@ pub fn request_with_history(
         let mut encoded = message(
             if role == "assistant" { 2 } else { 1 },
             &content,
-            &calls,
+            &wire_calls,
             "",
             &images,
         )?;
         if let Some(step) = steps.get(&index) {
-            if role != "assistant" || calls.is_empty() || uid != step.model {
+            if role != "assistant" || wire_calls.is_empty() || uid != step.model {
                 return Err("Devin signature belongs to another model or turn".into());
             }
             encoded.extend(string(12, &step.signature));
@@ -178,14 +301,18 @@ pub fn request_with_history(
             encoded.extend(string(22, &step.model));
         }
         turns.push(encoded);
-        pending = calls;
+        pending = pending_calls;
     }
     for call in pending.drain(..) {
+        let native_id = call["native_id"]
+            .as_str()
+            .or_else(|| call["id"].as_str())
+            .unwrap_or("");
         turns.push(message(
             4,
             "Tool use was interrupted and did not produce a result.",
             &[],
-            call["id"].as_str().unwrap_or(""),
+            native_id,
             &[],
         )?);
     }
@@ -325,6 +452,7 @@ pub struct DevinStream {
     frames: Frames,
     chat: ChatStream,
     ended: bool,
+    counted: bool,
     stop: u64,
     usage: [u64; 4],
     tool: Option<usize>,
@@ -338,6 +466,7 @@ impl DevinStream {
             frames: Frames::default(),
             chat: ChatStream::new(model, id),
             ended: false,
+            counted: false,
             stop: 0,
             usage: [0; 4],
             tool: None,
@@ -365,7 +494,7 @@ impl DevinStream {
                 let end: Value = serde_json::from_slice(&data)
                     .map_err(|_| "invalid Devin Connect completion")?;
                 if !end["error"].is_null() {
-                    self.status = Some(super::failure_status(&end["error"].to_string()));
+                    self.status = Some(connect_error_status(&end["error"]));
                     return Err("Devin returned a Connect error".into());
                 }
                 self.ended = true;
@@ -408,6 +537,8 @@ impl DevinStream {
                             }
                             if let Some(c) = &mut self.capture {
                                 id = c.turn.open(id, &name)?;
+                            } else {
+                                id = sanitize_tool_call_id(&id);
                             }
                             out.extend(self.chat.delta(json!({"tool_calls":[{"index":i,"id":id,"type":"function","function":{"name":name,"arguments":""}}]})));
                         }
@@ -440,6 +571,7 @@ impl DevinStream {
                                 self.usage[i] = v;
                             }
                         }
+                        self.counted |= self.usage.iter().any(|&v| v > 0);
                     }
                     _ => {}
                 }
@@ -455,6 +587,9 @@ impl DevinStream {
         if !self.chat.begun {
             self.status = Some(502);
             return Err("Devin completed without text, reasoning or tool calls".into());
+        }
+        if !self.counted {
+            return Err("Devin ended the stream without token usage".into());
         }
         if self.tool.is_some() {
             self.arguments.finish()?;
@@ -525,6 +660,7 @@ mod tests {
         let mut s = DevinStream::new("m", "id");
         s.push(&call("{\"n\":")).unwrap();
         s.push(&frame(0, &bytes(6, &string(3, "3}")))).unwrap();
+        s.push(&frame(0, &bytes(7, &uint(2, 5)))).unwrap();
         s.push(&frame(2, b"{}")).unwrap();
         assert!(String::from_utf8(s.finish().unwrap().concat())
             .unwrap()
@@ -580,5 +716,82 @@ mod tests {
         stream.push(&frame(0, &bytes(7, &uint(2, 120)))).unwrap();
         assert!(stream.finish().is_err());
         assert_eq!(stream.failure_status(), None);
+
+        // Truncated reply with content and Connect end but no field-7 usage count fails finish():
+        let mut uncounted = DevinStream::new("model", "id");
+        uncounted
+            .push(&frame(0, &string(3, "cut off mid-sentence")))
+            .unwrap();
+        uncounted.push(&frame(2, b"{}")).unwrap();
+        assert!(uncounted.finish().is_err());
+    }
+
+    #[test]
+    fn internal_error_resource_exhausted_maps_away_from_429_and_tool_ids_and_images_roundtrip() {
+        use super::super::ProviderStream;
+        let mut s = DevinStream::new("m", "id");
+        assert!(s
+            .push(&frame(
+                2,
+                br#"{"error":{"code":"resource_exhausted","message":"an internal error occurred"}}"#
+            ))
+            .is_err());
+        assert_eq!(s.failure_status(), Some(502));
+        assert_eq!(
+            connect_error_status(
+                &json!({"code":"resource_exhausted","message":"an internal error occurred: payload too large"})
+            ),
+            413
+        );
+        assert_eq!(
+            connect_error_status(
+                &json!({"code":"resource_exhausted","message":"daily quota exhausted"})
+            ),
+            429
+        );
+
+        for raw_id in [
+            "call:1/2#3",
+            "call_0123456789abcdef#00112233445566778899aabbccddeeff",
+            "dv_literal",
+        ] {
+            let safe = sanitize_tool_call_id(raw_id);
+            assert!(safe.len() <= 64);
+            assert!(safe
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+            assert_eq!(restore_tool_call_id(&safe), raw_id);
+
+            let chat = json!({
+                "messages": [
+                    {"role": "user", "content": "check"},
+                    {"role": "assistant", "tool_calls": [{"id": safe, "type": "function", "function": {"name": "shot", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": safe, "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}]}
+                ]
+            });
+            let wire = request(&chat, "swe-2", "k", "macos").unwrap();
+            let body = &wire[5..];
+            let mut saw_call = false;
+            let mut saw_tool_img = false;
+            for (n, f) in fields(body).unwrap() {
+                if let (3, Field::Bytes(msg_bytes)) = (n, f) {
+                    let mf = fields(msg_bytes).unwrap();
+                    let role = field_int(&mf, 2);
+                    if role == 2 {
+                        for (mn, mv) in &mf {
+                            if let (6, Field::Bytes(cb)) = (*mn, mv) {
+                                assert_eq!(field_text(&fields(cb).unwrap(), 1), raw_id);
+                                saw_call = true;
+                            }
+                        }
+                    } else if role == 4 {
+                        assert_eq!(field_text(&mf, 7), raw_id);
+                        assert_eq!(field_text(&mf, 3), "(no output)");
+                        saw_tool_img = mf.iter().any(|(mn, _)| *mn == 10);
+                    }
+                }
+            }
+            assert!(saw_call && saw_tool_img);
+        }
     }
 }

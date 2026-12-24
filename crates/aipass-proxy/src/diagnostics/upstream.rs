@@ -28,6 +28,10 @@ pub(crate) async fn read_error(
 pub(crate) struct UpstreamError {
     pub(crate) detail: String,
     pub(crate) denied: bool,
+    pub(crate) rate_limited: bool,
+    pub(crate) overloaded: bool,
+    pub(crate) invalid_api_key: bool,
+    pub(crate) retry_after: Option<Duration>,
 }
 
 pub(crate) async fn read_error_stream(
@@ -58,9 +62,22 @@ pub(crate) async fn read_error_stream(
     } else {
         error_detail(&body, target, local_tokens)
     };
+    let parsed = serde_json::from_slice::<Value>(&body).ok();
+    let rate_limited = parsed.as_ref().is_some_and(rejection::rate_limited);
+    let overloaded = parsed.as_ref().is_some_and(rejection::overloaded);
+    let invalid_api_key = parsed.as_ref().is_some_and(rejection::invalid_api_key);
+    let retry_after = parsed.as_ref().and_then(rate_limit::carried_retry_after);
+    drop(parsed);
     let denied = rejection::denied(status, &body);
     body.zeroize();
-    UpstreamError { detail, denied }
+    UpstreamError {
+        detail,
+        denied,
+        rate_limited,
+        overloaded,
+        invalid_api_key,
+        retry_after,
+    }
 }
 
 pub(crate) fn error_detail(bytes: &[u8], target: &ResolvedTarget, local_tokens: &[&str]) -> String {
@@ -83,6 +100,7 @@ pub(crate) fn error_detail(bytes: &[u8], target: &ResolvedTarget, local_tokens: 
 }
 
 fn error_fields(value: &Value) -> String {
+    let value = rejection::unwrap_single(value);
     let error = value
         .pointer("/response/error")
         .filter(|v| !v.is_null())

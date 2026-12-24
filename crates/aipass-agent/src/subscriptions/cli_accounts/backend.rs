@@ -178,7 +178,7 @@ pub(super) async fn copilot_api(c: &Context) -> Result<String> {
 pub(super) async fn google(c: &Context, method: &str, body: Value) -> Result<Value> {
     json_request(
         signed(c, c.client.post(format!("{GEMINI}:{method}")))?
-            .header("User-Agent", "GeminiCLI/0.34.0")
+            .header("User-Agent", "GeminiCLI/0.61.0")
             .json(&body),
     )
     .await

@@ -28,6 +28,14 @@ struct Call {
 impl Adapter {
     pub fn prepare(body: &mut Value) -> Result<Self, String> {
         super::validate_request(body)?;
+        if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
+            include.retain(|v| v.as_str() != Some("output.encrypted_content"));
+            if include.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("include");
+                }
+            }
+        }
         if body.get("messages").is_some() {
             for tool in body
                 .get_mut("tools")
@@ -69,6 +77,15 @@ impl Adapter {
         if body.get("tools").is_some() {
             body["tools"] = json!(tools);
         }
+        let mut used_ids: std::collections::HashSet<String> = body
+            .get("input")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
         for item in body
             .get_mut("input")
             .and_then(Value::as_array_mut)
@@ -76,6 +93,22 @@ impl Adapter {
             .flatten()
         {
             match item["type"].as_str() {
+                Some(kind @ ("tool_search_call" | "tool_search_output")) => {
+                    let has_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty());
+                    if !has_id {
+                        let prefix = if kind == "tool_search_call" {
+                            "tsc_"
+                        } else {
+                            "tso_"
+                        };
+                        let id = synthesize_item_id(prefix, kind, item, &used_ids);
+                        used_ids.insert(id.clone());
+                        item["id"] = json!(id);
+                    }
+                }
                 Some("function_call" | "custom_tool_call") => {
                     let custom = item["type"] == "custom_tool_call";
                     let name = item["name"]
@@ -382,6 +415,44 @@ impl Adapter {
         Ok(before)
     }
 }
+fn synthesize_item_id(
+    prefix: &str,
+    kind: &str,
+    item: &Value,
+    used: &std::collections::HashSet<String>,
+) -> String {
+    let cid = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+    let rest = cid.split_once('_').map(|(_, tail)| tail).unwrap_or(cid);
+    if !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        let candidate = format!("{prefix}{rest}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+    }
+    let seed = if cid.is_empty() {
+        format!("{kind}\0{item}")
+    } else {
+        format!("{kind}\0{cid}")
+    };
+    let hash = format!("{:x}", Sha256::digest(seed.as_bytes()));
+    let base = format!("{prefix}{}", &hash[..24]);
+    if !used.contains(&base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 fn custom_input(args: &str) -> Result<String, String> {
     let value: Value = serde_json::from_str(args).map_err(|_| "invalid Grok custom arguments")?;
     if value.as_object().is_none_or(|o| o.len() != 1) {

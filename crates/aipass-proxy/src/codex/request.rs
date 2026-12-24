@@ -4,16 +4,32 @@ use serde_json::{json, Map, Value};
 
 pub(super) fn adapt(body: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
-        if reasoning.get("effort").and_then(Value::as_str) == Some("ultra") {
-            reasoning.insert("effort".into(), json!("max"));
+        match reasoning.get("effort").and_then(Value::as_str) {
+            Some("ultra") => {
+                reasoning.insert("effort".into(), json!("max"));
+            }
+            Some("persistent") => {
+                reasoning.insert("effort".into(), json!("disabled"));
+            }
+            _ => {}
         }
     }
-    if body
+    let effort = body
         .get("reasoning")
         .and_then(|v| v.get("effort"))
-        .and_then(Value::as_str)
-        != Some("none")
-    {
+        .and_then(Value::as_str);
+    if effort == Some("disabled") {
+        if let Some(include) = body.get_mut("include").and_then(Value::as_array_mut) {
+            include.retain(|v| v != "reasoning.encrypted_content");
+        }
+        if body
+            .get("include")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            body.remove("include");
+        }
+    } else if effort != Some("none") {
         let include = body.entry("include").or_insert_with(|| json!([]));
         let include = include
             .as_array_mut()
@@ -113,6 +129,11 @@ mod tests {
         let v = prepare(
             json!({"input":[],"reasoning":{"effort":"none"},"include":["web_search_call.action.sources"]}),
         );
+        assert_eq!(v["include"], json!(["web_search_call.action.sources"]));
+        let v = prepare(
+            json!({"input":[],"reasoning":{"effort":"persistent"},"include":["reasoning.encrypted_content","web_search_call.action.sources"]}),
+        );
+        assert_eq!(v["reasoning"]["effort"], "disabled");
         assert_eq!(v["include"], json!(["web_search_call.action.sources"]));
     }
     #[test]

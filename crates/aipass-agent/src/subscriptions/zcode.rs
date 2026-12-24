@@ -1,25 +1,29 @@
 use super::*;
-use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm,
-};
-use sha2::{Digest, Sha256};
-const ZCODE: &str = "https://zcode.z.ai";
-fn root(site: &str) -> &'static str {
+mod models;
+mod native;
+mod pat;
+mod quota;
+
+pub(super) const ZCODE: &str = "https://zcode.z.ai";
+pub(super) const APP_VERSION: &str = "4.2.0";
+
+pub(super) fn root(site: &str) -> &'static str {
     if site == "bigmodel" {
         "https://bigmodel.cn"
     } else {
         "https://api.z.ai"
     }
 }
-fn base(site: &str) -> &'static str {
+
+pub(super) fn base(site: &str) -> &'static str {
     if site == "bigmodel" {
         "https://open.bigmodel.cn/api/anthropic"
     } else {
         "https://api.z.ai/api/anthropic"
     }
 }
-fn platform() -> String {
+
+pub(super) fn platform() -> String {
     format!(
         "{}-{}",
         if cfg!(target_os = "macos") {
@@ -36,7 +40,8 @@ fn platform() -> String {
         }
     )
 }
-fn request(
+
+pub(super) fn request(
     c: &Context,
     method: reqwest::Method,
     url: &str,
@@ -46,17 +51,18 @@ fn request(
     let mut r = c
         .client
         .request(method, url)
-        .header("User-Agent", "ZCode/3.14.3")
+        .header("User-Agent", format!("ZCode/{APP_VERSION}"))
         .header("Accept", "application/json");
     if !auth.is_empty() {
         r = r.header("Authorization", auth);
     }
-    if url.starts_with(ZCODE) {
+    if url.starts_with(ZCODE) && !device.is_empty() {
         r = r.header("X-Device-Mid", device);
     }
     r
 }
-async fn data(r: RequestBuilder) -> Result<Value> {
+
+pub(super) async fn data(r: RequestBuilder) -> Result<Value> {
     let v = json_request(r).await?;
     let code = v["code"]
         .as_str()
@@ -67,16 +73,20 @@ async fn data(r: RequestBuilder) -> Result<Value> {
     }
     Ok(v["data"].clone())
 }
-fn state(c: &Context) -> Result<Value> {
+
+pub(super) fn state(c: &Context) -> Result<Value> {
     if c.auth["type"] == "api" {
-        Ok(
-            json!({"site":c.auth["metadata"]["site"].as_str().unwrap_or("zai"),"key":c.auth["key"],"device":c.session}),
-        )
+        Ok(json!({
+            "site": c.auth["metadata"]["site"].as_str().unwrap_or("zai"),
+            "key": c.auth["key"],
+            "device": c.session,
+        }))
     } else {
         serde_json::from_str(s(&c.auth, "refresh")).map_err(|_| "invalid ZCode account".into())
     }
 }
-fn team(req: RequestBuilder, st: &Value) -> RequestBuilder {
+
+pub(super) fn team(req: RequestBuilder, st: &Value) -> RequestBuilder {
     if !s(st, "org").is_empty() && !s(st, "project").is_empty() {
         req.header("Bigmodel-Organization", s(st, "org"))
             .header("Bigmodel-Project", s(st, "project"))
@@ -88,7 +98,8 @@ fn team(req: RequestBuilder, st: &Value) -> RequestBuilder {
         req
     }
 }
-async fn plan(c: &Context, st: &Value) -> Result<String> {
+
+pub(super) async fn plan(c: &Context, st: &Value) -> Result<String> {
     let v = data(request(
         c,
         reqwest::Method::GET,
@@ -104,8 +115,9 @@ async fn plan(c: &Context, st: &Value) -> Result<String> {
         .map(|x| s(x, "productName").to_owned())
         .unwrap_or_default())
 }
-async fn start(c: &Context, st: &Value) -> Result<bool> {
-    if s(st, "jwt").is_empty() || !s(st, "org").is_empty() {
+
+pub(super) async fn start(c: &Context, st: &Value) -> Result<bool> {
+    if s(st, "jwt").is_empty() || !s(st, "org").is_empty() || st["pat"].is_object() {
         return Ok(false);
     }
     if s(st, "key").is_empty() {
@@ -113,58 +125,7 @@ async fn start(c: &Context, st: &Value) -> Result<bool> {
     }
     Ok(plan(c, st).await?.is_empty())
 }
-async fn key(c: &Context, st: &Value, auth: &str, team_key: bool) -> Result<String> {
-    let mut url = url::Url::parse(root(s(st, "site"))).unwrap();
-    url.path_segments_mut()
-        .map_err(|_| "invalid ZCode API root")?
-        .extend([
-            "api",
-            "biz",
-            "v1",
-            "organization",
-            s(st, "org"),
-            "projects",
-            s(st, "project"),
-            "api_keys",
-        ]);
-    let req = |method| team(request(c, method, url.as_str(), auth, s(st, "device")), st);
-    let name = if team_key {
-        "zcode-team-api-key"
-    } else {
-        "zcode-api-key"
-    };
-    let list = data(req(reqwest::Method::GET)).await?;
-    let mut id = list
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|k| k["name"] == name && (!team_key || k["keyType"] == 2 || k["keyType"] == "2"))
-        .map(|k| s(k, "apiKey").to_owned())
-        .unwrap_or_default();
-    if id.is_empty() {
-        let mut b = json!({"name":name});
-        if team_key {
-            b["keyType"] = json!(2);
-        }
-        id = s(&data(req(reqwest::Method::POST).json(&b)).await?, "apiKey").into();
-    }
-    if id.is_empty() {
-        return Err("ZCode returned no project key".into());
-    }
-    url.path_segments_mut().unwrap().extend(["copy", &id]);
-    let v = data(team(
-        request(c, reqwest::Method::GET, url.as_str(), auth, s(st, "device")),
-        st,
-    ))
-    .await?;
-    if s(&v, "secretKey").is_empty() {
-        if team_key {
-            return Ok(id);
-        }
-        return Err("ZCode returned no key secret".into());
-    }
-    Ok(format!("{id}.{}", s(&v, "secretKey")))
-}
+
 async fn signed_in(c: &Context, site: &str, token: &str, jwt: &str, device: &str) -> Result<Value> {
     let auth = if site == "bigmodel" {
         token.to_owned()
@@ -211,7 +172,14 @@ async fn signed_in(c: &Context, site: &str, token: &str, jwt: &str, device: &str
             if kind != is_team {
                 continue;
             }
-            let mut st = json!({"site":site,"device":device,"jwt":jwt,"org":org["organizationId"],"project":p["projectId"],"token":auth});
+            let mut st = json!({
+                "site": site,
+                "device": device,
+                "jwt": jwt,
+                "org": org["organizationId"],
+                "project": p["projectId"],
+                "token": auth
+            });
             let name = if is_team {
                 let d = data(team(
                     request(
@@ -237,7 +205,11 @@ async fn signed_in(c: &Context, site: &str, token: &str, jwt: &str, device: &str
             } else {
                 String::new()
             };
-            st["key"] = json!(key(c, &st, &auth, is_team).await?);
+            let issued = pat::obtain_project_key(c, &st, &auth, is_team).await?;
+            st["key"] = json!(issued.secret_or_token);
+            if let Some(pat_meta) = issued.pat {
+                st["pat"] = pat_meta;
+            }
             if is_team {
                 st["plan"] = json!(name);
                 return Ok(st);
@@ -254,7 +226,7 @@ async fn signed_in(c: &Context, site: &str, token: &str, jwt: &str, device: &str
     }
     if !jwt.is_empty() {
         let st = json!({"site":site,"device":device,"jwt":jwt});
-        let b = start_balance(c, &st).await?;
+        let b = quota::start_balance(c, &st).await?;
         if b["plans"]
             .as_array()
             .into_iter()
@@ -266,140 +238,10 @@ async fn signed_in(c: &Context, site: &str, token: &str, jwt: &str, device: &str
     }
     Err("No active GLM Coding Plan, team seat, or ZCode Start Plan".into())
 }
-fn decrypt(key: &[u8], v: &Value) -> Option<String> {
-    let p = v
-        .as_str()?
-        .strip_prefix("enc:v1:")?
-        .split('.')
-        .collect::<Vec<_>>();
-    if p.len() != 3 {
-        return None;
-    }
-    let iv: [u8; 12] = URL_SAFE_NO_PAD
-        .decode(p[0].trim_end_matches('='))
-        .ok()?
-        .try_into()
-        .ok()?;
-    let mut bytes = URL_SAFE_NO_PAD.decode(p[2].trim_end_matches('=')).ok()?;
-    bytes.extend(URL_SAFE_NO_PAD.decode(p[1].trim_end_matches('=')).ok()?);
-    let plain = Aes256Gcm::new_from_slice(key)
-        .ok()?
-        .decrypt((&iv).into(), bytes.as_slice())
-        .ok()?;
-    String::from_utf8(plain).ok()
-}
-fn native(source: &Value) -> Result<Value> {
-    let home = home()?;
-    let dir = native_import::root(source).unwrap_or_else(|| home.join(".zcode/v2"));
-    let selected = native_import::selector(source);
-    let store = read_json(&dir.join("credentials.json"))?;
-    let os = if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(windows) {
-        "win32"
-    } else {
-        "linux"
-    };
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_default();
-    let seed = std::env::var("ZCODE_CREDENTIAL_SECRET").unwrap_or_else(|_| {
-        format!(
-            "zcode-credential-fallback:{os}:{}:{}",
-            home.display(),
-            user.rsplit('\\').next().unwrap_or("")
-        )
-    });
-    let key = Sha256::digest(seed.as_bytes());
-    let mut key_owner = String::new();
-    let mut st = json!({"site":"zai","device":uuid::Uuid::new_v4().to_string(),"source":"zcode","jwt":decrypt(&key,&store["zcodejwttoken"]).unwrap_or_default().trim_start_matches("Bearer "),"key":""});
-    for (name, v) in store.as_object().ok_or("invalid ZCode credential store")? {
-        if name.contains(":coding-plan:")
-            && name.ends_with(":api-key")
-            && (selected.is_empty() || selected == format!("key:{name}"))
-        {
-            if let Some(k) = decrypt(&key, v).filter(|k| k.contains('.')) {
-                let site = if name.contains(":bigmodel-") {
-                    "bigmodel"
-                } else {
-                    "zai"
-                };
-                if s(&st, "key").is_empty() || site == "zai" {
-                    st["key"] = json!(k);
-                    st["site"] = json!(site);
-                    // The vendor credential key is scoped by stable user ID.
-                    // Site-wide user_info describes only the latest login.
-                    key_owner = name
-                        .split_once(":coding-plan:")
-                        .map(|(user, _)| user.to_owned())
-                        .unwrap_or_default();
-                }
-            }
-        }
-    }
-    if let Ok(settings) = read_json(&dir.join("setting.json")) {
-        for site in ["zai", "bigmodel"] {
-            let sel = &settings["providerFamilyConnectionSelections"][site];
-            if sel["kind"] == "team-coding-plan"
-                && (selected.is_empty() || selected == format!("team:{site}"))
-            {
-                if let Some(tok) = decrypt(&key, &store[format!("oauth:{site}:access_token")]) {
-                    st["site"] = json!(site);
-                    st["org"] = json!(crate::community::identity_value(&sel["organizationId"])
-                        .unwrap_or_default());
-                    st["project"] = json!(
-                        crate::community::identity_value(&sel["projectId"]).unwrap_or_default()
-                    );
-                    st["token"] = json!(tok);
-                    st["key"] = json!("");
-                    key_owner.clear();
-                    break;
-                }
-            }
-        }
-    }
-    if (selected.starts_with("key:") && s(&st, "key").is_empty())
-        || (selected.starts_with("team:") && s(&st, "token").is_empty())
-    {
-        return Err("Selected ZCode sign-in is unavailable".into());
-    }
-    let mut identity = key_owner;
-    for site in ["zai", "bigmodel"] {
-        if site != s(&st, "site") {
-            continue;
-        }
-        if identity.is_empty() {
-            if let Some(info) = decrypt(&key, &store[format!("oauth:{site}:user_info")])
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            {
-                identity = crate::community::identity_value(&info["user_id"])
-                    .or_else(|| crate::community::identity_value(&info["email"]))
-                    .unwrap_or_default();
-                if !identity.is_empty() {
-                    break;
-                }
-            }
-        }
-    }
-    if s(&st, "key").is_empty() && s(&st, "jwt").is_empty() && s(&st, "token").is_empty() {
-        return Err("ZCode is not signed in".into());
-    }
-    if !selected.is_empty() && !identity.is_empty() {
-        identity = format!(
-            "{}::{}::{}::{}",
-            identity,
-            s(&st, "site"),
-            s(&st, "org"),
-            s(&st, "project")
-        );
-    }
-    Ok(
-        json!({"type":"oauth","access":if s(&st,"key").is_empty(){s(&st,"jwt")}else{s(&st,"key")},"refresh":st.to_string(),"expires":0,"accountId":identity}),
-    )
-}
+
 pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
     if method == 2 {
-        return native(&c.auth);
+        return native::import(&c.auth);
     }
     let site = if method == 1 { "bigmodel" } else { "zai" };
     let poll = format!("Bearer {}{}", hex_id(), hex_id());
@@ -424,7 +266,7 @@ pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
             "redirect_uri"
         },
         &format!(
-            "{ZCODE}/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback&app_version=3.14.3"
+            "{ZCODE}/app/oauth/login?redirect=zcode%3A%2F%2Foauth%2Fcallback&app_version={APP_VERSION}"
         ),
     );
     c.challenge(url.as_str(), "Sign in to ZCode in the browser.", false)
@@ -459,30 +301,62 @@ pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
             .or(got[site]["accessToken"].as_str())
             .ok_or("ZCode gave no token")?;
         let st = signed_in(c, site, token, s(&got, "token"), &device).await?;
-        return Ok(
-            json!({"type":"oauth","access":st["key"].as_str().filter(|s|!s.is_empty()).unwrap_or(s(&st,"jwt")),"refresh":st.to_string(),"expires":0,"accountId":got["user"]["user_id"].as_str().or(got["user"]["email"].as_str()).unwrap_or("")}),
-        );
+        let expires_ms = st["pat"]["expiresAt"].as_u64().unwrap_or(0);
+        return Ok(json!({
+            "type": "oauth",
+            "access": st["key"].as_str().filter(|s| !s.is_empty()).unwrap_or(s(&st, "jwt")),
+            "refresh": st.to_string(),
+            "expires": expires_ms,
+            "accountId": got["user"]["user_id"].as_str().or(got["user"]["email"].as_str()).unwrap_or("")
+        }));
     }
     Err("ZCode sign-in timed out".into())
 }
+
 pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     let mut st = state(c)?;
     if st["source"] == "zcode" {
-        let next = native(&c.auth)?;
+        let next = native::import(&c.auth)?;
         if s(&next, "accountId").is_empty() || next["accountId"] != c.auth["accountId"] {
             return Err("ZCode native account changed; reconnect explicitly".into());
         }
-        let new: Value = serde_json::from_str(s(&next, "refresh"))
+        let mut new: Value = serde_json::from_str(s(&next, "refresh"))
             .map_err(|_| "invalid ZCode native account")?;
-        if new["key"] != st["key"] || new["jwt"] != st["jwt"] {
-            c.save(next).await?;
+        // Preserve already-exchanged PAT access token while its location and expiry remain valid.
+        if new["pat"].is_object()
+            && st["pat"].is_object()
+            && new["pat"]["org"] == st["pat"]["org"]
+            && new["pat"]["project"] == st["pat"]["project"]
+            && new["pat"]["apiKeyId"] == st["pat"]["apiKeyId"]
+            && !s(&st, "key").is_empty()
+        {
+            new["key"] = st["key"].clone();
+            new["pat"]["expiresAt"] = st["pat"]["expiresAt"].clone();
+        }
+        if new["key"] != st["key"] || new["jwt"] != st["jwt"] || new["pat"] != st["pat"] {
+            let mut updated = next;
+            updated["access"] = json!(if s(&new, "key").is_empty() {
+                s(&new, "jwt")
+            } else {
+                s(&new, "key")
+            });
+            updated["refresh"] = json!(new.to_string());
+            c.save(updated).await?;
             st = state(c)?;
         }
     }
-    if !s(&st, "org").is_empty() && s(&st, "key").is_empty() {
-        st["key"] = json!(key(c, &st, s(&st, "token"), true).await?);
+    if st["pat"].is_object() {
+        pat::ensure_fresh_pat(c, &mut st).await?;
+    } else if !s(&st, "org").is_empty() && s(&st, "key").is_empty() {
+        let auth_header = pat::business_auth(s(&st, "site"), s(&st, "token"));
+        let issued = pat::obtain_project_key(c, &st, &auth_header, true).await?;
+        st["key"] = json!(issued.secret_or_token);
+        if let Some(pat_meta) = issued.pat {
+            st["pat"] = pat_meta;
+        }
         let mut next = c.auth.clone();
         next["access"] = st["key"].clone();
+        next["expires"] = json!(st["pat"]["expiresAt"].as_u64().unwrap_or(0));
         next["refresh"] = json!(st.to_string());
         c.save(next).await?;
     }
@@ -494,219 +368,62 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     }
     Ok(())
 }
+
 pub(super) async fn models(c: &mut Context) -> Result<Value> {
-    let st = state(c)?;
-    let start = start(c, &st).await?;
-    let v = data(
-        request(
-            c,
-            reqwest::Method::GET,
-            &format!("{ZCODE}/api/v1/client/configs"),
-            "",
-            s(&st, "device"),
-        )
-        .query(&[("app_version", "3.14.3"), ("platform", &platform())]),
-    )
-    .await?;
-    let url = s(&v["configs"], "builtin_provider_config_json");
-    let u = url::Url::parse(url).map_err(|_| "ZCode gave no model config")?;
-    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
-        return Err("invalid ZCode config URL".into());
-    }
-    let cfg = json_request(c.client.get(u)).await?;
-    let plan = if start {
-        "account:zai-start-plan"
-    } else if st["site"] == "bigmodel" {
-        "account:bigmodel-individual-coding-plan"
-    } else {
-        "account:zai-individual-coding-plan"
-    };
-    let cfg = &cfg["config"];
-    let mut ids = std::collections::BTreeSet::new();
-    for rule in cfg["providerConfigRules"]["providerRules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["providerId"] == plan)
-    {
-        for id in rule["builtinModelIds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            ids.insert(id.to_owned());
-        }
-    }
-    for rule in cfg["modelConfigRules"]["builtinProviderModelRules"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["providerId"] == plan)
-    {
-        let id = s(rule, "modelId");
-        if rule["config"]["enabled"] == false {
-            ids.retain(|k| !k.eq_ignore_ascii_case(id));
-        } else {
-            ids.insert(id.into());
-        }
-    }
-    let mut out = json!({});
-    for id in ids {
-        let mut m = model(&id, &id, "anthropic", base(s(&st, "site")), 0, 0);
-        for rule in cfg["modelConfigRules"]["modelRules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if regex::RegexBuilder::new(&format!("^(?:{})$", s(rule, "modelMatch")))
-                .case_insensitive(true)
-                .size_limit(1024 * 1024)
-                .build()
-                .is_ok_and(|r| r.is_match(&id))
-            {
-                let x = &rule["config"];
-                if x["properties"]["contextWindow"].is_number() {
-                    m["limit"]["context"] = x["properties"]["contextWindow"].clone();
-                }
-                if x["optionSpecs"]["maxOutputTokens"]["max"].is_number() {
-                    m["limit"]["output"] = x["optionSpecs"]["maxOutputTokens"]["max"].clone();
-                }
-                m["attachment"] = json!(x["properties"]["inputFormat"]["supportsImage"] == true);
-                m["variants"] = json!({});
-                for effort in x["optionSpecs"]["reasoningLevel"]["values"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    let e = match effort {
-                        "disabled" => "none",
-                        "enabled" => "high",
-                        _ => effort,
-                    };
-                    m["variants"][e] = json!({"reasoningEffort":e});
-                }
-            }
-        }
-        out[&id] = m;
-    }
-    Ok(out)
-}
-fn number(v: &Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-}
-async fn start_balance(c: &Context, st: &Value) -> Result<Value> {
-    data(request(
-        c,
-        reqwest::Method::GET,
-        &format!("{ZCODE}/api/v1/zcode-plan/billing/balance?app_version=3.14.3"),
-        &format!("Bearer {}", s(st, "jwt")),
-        s(st, "device"),
-    ))
-    .await
-}
-pub(super) async fn usage(c: &mut Context) -> Result<Value> {
-    let st = state(c)?;
-    let mut windows = vec![];
-    if start(c, &st).await? {
-        let b = start_balance(c, &st).await?;
-        for x in b["balances"].as_array().into_iter().flatten() {
-            let total = number(&x["total_units"]);
-            let used =
-                number(&x["used_units"]).or_else(|| Some(total? - number(&x["remaining_units"])?));
-            let expired = b["plans"].as_array().into_iter().flatten().any(|p| {
-                p["user_plan_id"] == x["user_plan_id"]
-                    && (s(p, "status") == "expired"
-                        || number(&p["ends_at"]).is_some_and(|t| t * 1000.0 <= now() as f64))
-            });
-            if expired {
-                continue;
-            }
-            if let (Some(t), Some(u)) = (total.filter(|v| *v > 0.0), used) {
-                let models: Vec<_> = x["capabilities"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim_start_matches("model:"))
-                    .collect();
-                windows.push(json!({"name":x["show_name"].as_str().unwrap_or("Credits"),"used":100.0*u/t,"models":models,"resetsAt":iso_ms(number(&x["expires_at"]).unwrap_or(0.0)*1000.0)}));
-            }
-        }
-        return Ok(json!({"plan":"Start Plan","windows":windows}));
-    }
-    let suffix = if s(&st, "org").is_empty() {
-        ""
-    } else {
-        "?type=2"
-    };
-    let d = data(team(
-        request(
-            c,
-            reqwest::Method::GET,
-            &format!(
-                "{}/api/monitor/usage/quota/limit{suffix}",
-                root(s(&st, "site"))
-            ),
-            s(&st, "key"),
-            s(&st, "device"),
-        ),
-        &st,
-    ))
-    .await?;
-    for x in d["limits"].as_array().into_iter().flatten() {
-        let unit = x["unit"].as_u64().unwrap_or(0);
-        let n = x["number"]
-            .as_u64()
-            .unwrap_or(if unit == 3 { 5 } else { 1 })
-            .max(1);
-        let span = quota_span(unit, n);
-        let total = number(&x["usage"]);
-        let used = if let Some(t) = total.filter(|t| *t > 0.0) {
-            number(&x["remaining"])
-                .map(|r| 100.0 * (t - r) / t)
-                .or(number(&x["percentage"]))
-                .or_else(|| number(&x["currentValue"]).map(|u| 100.0 * u / t))
-        } else {
-            number(&x["percentage"])
-        };
-        windows.push(json!({"name":if x["type"]=="TIME_LIMIT"{"MCP · Month".into()}else{format!("{} hours",span/3600)},"used":used,"span":span,"aside":x["type"]=="TIME_LIMIT"||total==Some(0.0),"resetsAt":iso_ms(number(&x["nextResetTime"]).unwrap_or(0.0))}));
-    }
-    Ok(json!({"plan":format!("GLM Coding {}",s(&d,"level")),"windows":windows}))
-}
-fn quota_span(unit: u64, count: u64) -> u64 {
-    // Zhipu has returned both number=1 and number=7 for a single week.
-    if unit == 6 {
-        return 604800;
-    }
-    count.saturating_mul(match unit {
-        1 => 60,
-        3 => 3600,
-        4 => 86400,
-        5 => 2592000,
-        _ => 0,
-    })
+    models::list(c).await
 }
 
-fn iso_ms(ms: f64) -> Value {
-    if ms <= 0.0 {
-        return Value::Null;
-    }
-    time::OffsetDateTime::from_unix_timestamp((ms / 1000.0) as i64)
-        .ok()
-        .and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .map(Value::String)
-        .unwrap_or(Value::Null)
+pub(super) async fn usage(c: &mut Context) -> Result<Value> {
+    quota::usage(c).await
 }
+
+pub(super) enum StartPlanRejection {
+    Upstream { status: u16, message: String },
+    AccountRestricted(String),
+}
+
+pub(super) fn inspect_start_plan_json(status: u16, bytes: &[u8]) -> Option<StartPlanRejection> {
+    let parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let code = parsed
+        .get("code")
+        .or_else(|| parsed.pointer("/error/code"))
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        })
+        .unwrap_or_default();
+    if status == 405 && code == "3012" {
+        let msg = parsed["msg"]
+            .as_str()
+            .or(parsed.pointer("/error/message").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("request blocked due to unusual activity");
+        return Some(StartPlanRejection::AccountRestricted(format!(
+            "ZCode Start Plan restricted this account (HTTP 405, code 3012): {msg}"
+        )));
+    }
+    if status == 200 {
+        let is_messages = parsed["type"] == "message" || parsed["content"].is_array();
+        if !is_messages {
+            let upstream_status = if code == "1113" { 429 } else { 502 };
+            let detail = parsed["msg"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("empty envelope without Messages content");
+            return Some(StartPlanRejection::Upstream {
+                status: upstream_status,
+                message: format!("ZCode Start Plan upstream error (code {code}): {detail}"),
+            });
+        }
+    }
+    None
+}
+
 pub(super) async fn generate(c: &mut Context, _: &Value, mut body: Value) -> Result<()> {
     let st = state(c)?;
-    let start = start(c, &st).await?;
-    let endpoint = if start {
+    let is_start = start(c, &st).await?;
+    let endpoint = if is_start {
         format!("{ZCODE}/api/v1/zcode-plan/anthropic/v1/messages")
     } else {
         format!("{}/v1/messages", base(s(&st, "site")))
@@ -715,33 +432,38 @@ pub(super) async fn generate(c: &mut Context, _: &Value, mut body: Value) -> Res
         .client
         .post(endpoint)
         .header("anthropic-version", "2023-06-01");
-    if start {
+    if is_start {
         let date = time::OffsetDateTime::now_utc().date().to_string();
-        let os_version = os_version();
+        let release = kernel_release();
+        let triple = os_triple(&release);
         let context = aipass_proxy_conversion::providers::zcode::Environment {
-            cwd: "/tmp",
+            cwd: "",
             platform: vendor_platform(),
-            shell: if cfg!(windows) { "cmd" } else { "sh" },
-            os_version: &os_version,
+            shell: "",
+            os_version: &triple,
             date: &date,
         };
+        let device = s(&st, "device");
         aipass_proxy_conversion::providers::zcode::dress(
             &mut body,
             s(&st, "site"),
-            s(&st, "device"),
+            device,
             &context,
         )?;
         req = req
             .bearer_auth(s(&st, "jwt"))
             .header("HTTP-Referer", ZCODE)
-            .header("User-Agent", "ZCode/3.14.3 ai-sdk/anthropic/3.0.81")
-            .header("X-ZCode-App-Version", "3.14.3")
-            .header("X-Title", "Z Code@cli")
+            .header(
+                "User-Agent",
+                format!("ZCode/{APP_VERSION} ai-sdk/anthropic/3.0.81"),
+            )
+            .header("X-ZCode-App-Version", APP_VERSION)
+            .header("X-Title", "Z Code@electron")
             .header("X-Release-Channel", "production")
             .header("X-Client-Language", "en-US")
             .header("X-ZCode-Agent", "glm")
             .header("X-Client-Timezone", "UTC")
-            .header("X-Platform", vendor_platform())
+            .header("X-Platform", platform())
             .header(
                 "X-Os-Category",
                 if cfg!(target_os = "macos") {
@@ -750,19 +472,68 @@ pub(super) async fn generate(c: &mut Context, _: &Value, mut body: Value) -> Res
                     std::env::consts::OS
                 },
             )
-            .header("X-Os-Version", &os_version)
+            .header("X-Os-Version", &release)
             .header("x-request-id", uuid::Uuid::new_v4().to_string())
             .header("x-zcode-session-type", "main")
             .header("x-zcode-trace-id", uuid::Uuid::new_v4().to_string());
-    } else {
-        req = req
-            .bearer_auth(s(&st, "key"))
-            .header("x-api-key", s(&st, "key"));
+        if !device.is_empty() {
+            req = req.header("X-Device-Mid", device);
+        }
+        let response = send(req.json(&body)).await?;
+        let status = response.status().as_u16();
+        let is_sse = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+        if status == 405 || (status == 200 && !is_sse) {
+            let headers: Vec<_> = response
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|v| json!([k.as_str(), v])))
+                .collect();
+            let bytes = read_bytes(response, LIMIT).await?;
+            match inspect_start_plan_json(status, &bytes) {
+                Some(StartPlanRejection::AccountRestricted(err)) => return Err(err),
+                Some(StartPlanRejection::Upstream {
+                    status: err_status,
+                    message,
+                }) => {
+                    c.headers(err_status, json!([["content-type", "application/json"]]))
+                        .await?;
+                    c.data(
+                        json!({"type":"error","error":{"type":"api_error","message":message}})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .await?;
+                    return c.emit(json!({"type":"end"})).await;
+                }
+                None => {
+                    if (200..300).contains(&status) {
+                        let _ = c.served().await;
+                    }
+                    c.headers(status, json!(headers)).await?;
+                    c.data(&bytes).await?;
+                    return c.emit(json!({"type":"end"})).await;
+                }
+            }
+        }
+        return c.pipe(response).await;
     }
+    req = req
+        .bearer_auth(s(&st, "key"))
+        .header("x-api-key", s(&st, "key"));
     c.pipe(send(req.json(&body)).await?).await
 }
 
-fn active_start_plan(p: &Value) -> bool {
+pub(super) fn number(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .filter(|n| n.is_finite())
+}
+
+pub(super) fn active_start_plan(p: &Value) -> bool {
     let id = s(p, "plan_id").trim().to_lowercase();
     let name = s(p, "name").trim().to_lowercase();
     s(p, "status").trim().eq_ignore_ascii_case("active")
@@ -773,7 +544,21 @@ fn active_start_plan(p: &Value) -> bool {
                 .any(|s| s.contains("start-plan") || s.contains("start plan")))
 }
 
-fn os_version() -> String {
+pub(super) fn kernel_release() -> String {
+    #[cfg(unix)]
+    {
+        rustix::system::uname()
+            .release()
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from("unknown")
+    }
+}
+
+fn os_triple(release: &str) -> String {
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
     } else if cfg!(target_arch = "x86_64") {
@@ -781,23 +566,34 @@ fn os_version() -> String {
     } else {
         std::env::consts::ARCH
     };
-    #[cfg(unix)]
-    let release = rustix::system::uname()
-        .release()
-        .to_string_lossy()
-        .into_owned();
-    #[cfg(not(unix))]
-    let release = String::from("unknown");
     format!("{} {release} {arch}", vendor_platform())
 }
 
 #[cfg(test)]
-mod usage_tests {
+mod tests {
     use super::*;
+
     #[test]
-    fn weekly_quota_is_one_week_for_both_vendor_number_encodings() {
-        assert_eq!(quota_span(6, 1), 604800);
-        assert_eq!(quota_span(6, 7), 604800);
-        assert_eq!(quota_span(3, 5), 18000);
+    fn start_plan_rejects_empty_200_envelope_and_405_code_3012_while_preserving_messages() {
+        let empty = br#"{"code":0,"msg":"","logid":"20261224"}"#;
+        match inspect_start_plan_json(200, empty) {
+            Some(StartPlanRejection::Upstream { status, .. }) => assert_eq!(status, 502),
+            _ => panic!("expected upstream error for empty 200 envelope"),
+        }
+        let restricted =
+            br#"{"code":3012,"msg":"request has been blocked due to unusual activity."}"#;
+        match inspect_start_plan_json(405, restricted) {
+            Some(StartPlanRejection::AccountRestricted(msg)) => assert!(msg.contains("3012")),
+            _ => panic!("expected non-retriable account restriction for 405/3012"),
+        }
+        let ok_msg = br#"{"id":"msg_1","type":"message","content":[{"type":"text","text":"ok"}]}"#;
+        assert!(inspect_start_plan_json(200, ok_msg).is_none());
+    }
+
+    #[test]
+    fn kernel_release_excludes_platform_prefix_and_arch_suffix() {
+        let rel = kernel_release();
+        assert!(!rel.contains(' '));
+        assert!(os_triple(&rel).contains(&rel));
     }
 }

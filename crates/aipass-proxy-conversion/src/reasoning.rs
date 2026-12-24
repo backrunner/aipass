@@ -1,5 +1,158 @@
 //! Plain reasoning exposed by compatible APIs, including Mistral typed parts.
-use serde_json::Value;
+use serde_json::{json, Value};
+
+const DEFAULT_THINKING_MAX_TOKENS: u64 = 4096;
+
+pub(crate) fn claude_segment(model: &str) -> Option<String> {
+    let lower = model.to_ascii_lowercase();
+    lower
+        .split(['/', ':', '@'])
+        .find_map(|s| s.find("claude-").map(|idx| s[idx..].to_owned()))
+}
+
+pub(crate) fn is_claude_budget_only_model(model: &str) -> bool {
+    let Some(seg) = claude_segment(model) else {
+        return false;
+    };
+    let norm = seg.replace('.', "-");
+    norm.starts_with("claude-3-7-")
+        || norm == "claude-3-7"
+        || norm.starts_with("claude-4-5-")
+        || norm == "claude-4-5"
+        || ["sonnet", "opus", "haiku"].iter().any(|tier| {
+            let prefix = format!("claude-{tier}-4-5");
+            norm == prefix || norm.starts_with(&format!("{prefix}-"))
+        })
+}
+
+pub(crate) fn is_claude_4_6_model(model: &str) -> bool {
+    let Some(seg) = claude_segment(model) else {
+        return false;
+    };
+    let norm = seg.replace('.', "-");
+    norm.starts_with("claude-4-6-")
+        || norm == "claude-4-6"
+        || ["sonnet", "opus", "haiku"].iter().any(|tier| {
+            let prefix = format!("claude-{tier}-4-6");
+            norm == prefix || norm.starts_with(&format!("{prefix}-"))
+        })
+}
+
+pub(crate) fn effort_budget(effort: &str) -> u64 {
+    match effort.to_ascii_lowercase().as_str() {
+        "minimal" | "low" => 1024,
+        "medium" => 4096,
+        "high" => 16384,
+        "xhigh" | "max" | "ultra" => 31999,
+        _ => 4096,
+    }
+}
+
+pub(crate) fn clamp_thinking_budget(desired: u64, max_tokens: u64) -> u64 {
+    if max_tokens <= 1 {
+        return 0;
+    }
+    if max_tokens > 1024 {
+        let cap = (max_tokens - 1024).clamp(1024, max_tokens - 1);
+        desired.clamp(1024, cap)
+    } else {
+        desired.clamp(1, max_tokens - 1)
+    }
+}
+
+/// Fills missing `budget_tokens` (clamped `< max_tokens`) when
+/// `thinking.type == "enabled"`.
+pub fn ensure_enabled_thinking_budget(payload: &mut Value) -> bool {
+    let max_tokens = payload
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_THINKING_MAX_TOKENS);
+    let effort_hint = payload
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+        .map(effort_budget)
+        .unwrap_or(4096);
+    let Some(thinking) = payload.get_mut("thinking").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    if thinking.get("type").and_then(Value::as_str) == Some("enabled")
+        && thinking
+            .get("budget_tokens")
+            .and_then(Value::as_u64)
+            .is_none()
+    {
+        thinking.insert(
+            "budget_tokens".into(),
+            json!(clamp_thinking_budget(effort_hint, max_tokens)),
+        );
+        return true;
+    }
+    false
+}
+
+fn normalize_claude_thinking_controls(payload: &mut Value) -> bool {
+    let mut changed = false;
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let max_tokens = payload
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_THINKING_MAX_TOKENS);
+    if is_claude_budget_only_model(&model) {
+        let effort = payload
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(cfg) = obj.get_mut("output_config").and_then(Value::as_object_mut) {
+                if cfg.remove("effort").is_some() {
+                    changed = true;
+                }
+                if cfg.is_empty() {
+                    obj.remove("output_config");
+                    changed = true;
+                }
+            }
+            let is_adaptive = obj
+                .get("thinking")
+                .and_then(|t| t.get("type"))
+                .and_then(Value::as_str)
+                == Some("adaptive");
+            if is_adaptive || (obj.get("thinking").is_none() && effort.is_some()) {
+                let eff = effort.as_deref().unwrap_or("high");
+                if eff.eq_ignore_ascii_case("none") || eff.eq_ignore_ascii_case("disabled") {
+                    obj.insert("thinking".into(), json!({"type": "disabled"}));
+                } else {
+                    let budget = clamp_thinking_budget(effort_budget(eff), max_tokens);
+                    obj.insert(
+                        "thinking".into(),
+                        json!({"type": "enabled", "budget_tokens": budget}),
+                    );
+                }
+                changed = true;
+            }
+        }
+    } else if is_claude_4_6_model(&model) {
+        if let Some(cfg) = payload
+            .get_mut("output_config")
+            .and_then(Value::as_object_mut)
+        {
+            if cfg
+                .get("effort")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.eq_ignore_ascii_case("xhigh") || e.eq_ignore_ascii_case("ultra"))
+            {
+                cfg.insert("effort".into(), json!("max"));
+                changed = true;
+            }
+        }
+    }
+    changed |= ensure_enabled_thinking_budget(payload);
+    changed
+}
 
 /// Only nonblank signatures carry provider-owned state. Preserve malformed
 /// non-string signatures as bound instead of interpreting them as portable.
@@ -21,10 +174,10 @@ pub fn normalize_claude_thinking(payload: &mut Value, anthropic: bool) -> bool {
     {
         return false;
     }
+    let mut changed = normalize_claude_thinking_controls(payload);
     let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
-        return false;
+        return changed;
     };
-    let mut changed = false;
     messages.retain_mut(|message| {
         if message["role"] != "assistant" {
             return true;
@@ -97,6 +250,35 @@ pub(crate) fn chat_reasoning(message: &Value) -> String {
         }
     }
     text
+}
+
+pub(crate) fn responses_reasoning(item: &Value) -> String {
+    let summary: Vec<&str> = item
+        .get("summary")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !summary.is_empty() {
+        return summary.join("\n\n");
+    }
+    item.get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("type").and_then(Value::as_str) == Some("reasoning_text"))
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        })
+        .unwrap_or_default()
 }
 
 pub(crate) fn anthropic_reasoning(content: Option<&Value>) -> String {

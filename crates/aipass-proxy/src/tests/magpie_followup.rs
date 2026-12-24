@@ -721,3 +721,5 @@ fn unsigned_thinking_does_not_bind_a_tool_round_or_reach_claude() {
         }
     }
 }
+
+mod magpie_2026_12;

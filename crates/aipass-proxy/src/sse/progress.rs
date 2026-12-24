@@ -13,6 +13,7 @@ pub(super) fn part_output(part: &Value) -> bool {
                 | "text"
                 | "output_text"
                 | "summary_text"
+                | "reasoning_text"
                 | "thinking"
                 | "refusal"
         )
@@ -48,8 +49,12 @@ pub(crate) fn buffered_response_has_output(protocol: ProxyProtocol, bytes: &[u8]
             value["choices"].as_array().is_some_and(|choices| {
                 choices.iter().any(|c| {
                     let message = &c["message"];
-                    [
-                        "content",
+                    message.get("content").is_some_and(|v| {
+                        v.as_array().map_or_else(
+                            || json_value_has_output(v),
+                            |parts| parts.iter().any(part_output),
+                        )
+                    }) || [
                         "reasoning",
                         "reasoning_content",
                         "refusal",

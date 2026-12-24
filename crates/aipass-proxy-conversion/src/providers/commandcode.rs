@@ -1,5 +1,167 @@
 use super::connect::{text, ChatStream, Lines, ToolArguments};
 use serde_json::{json, Value};
+const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
+
+pub fn strip_billing_header_line(text: &str) -> String {
+    if text
+        .get(..BILLING_HEADER_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
+    {
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_default()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn is_google_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("google/") || lower.starts_with("gemini") || lower.contains("/gemini")
+}
+
+fn is_muse_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("meta/muse-")
+}
+
+fn strip_billing_from_blocks(blocks: &mut Vec<Value>) {
+    while let Some(first) = blocks.first_mut() {
+        let is_text = first
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|t| matches!(t, "text" | "input_text"));
+        if !is_text {
+            break;
+        }
+        let Some(raw) = first.get("text").and_then(Value::as_str) else {
+            break;
+        };
+        if !raw
+            .get(..BILLING_HEADER_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
+        {
+            break;
+        }
+        let stripped = strip_billing_header_line(raw);
+        if stripped.is_empty() {
+            blocks.remove(0);
+        } else {
+            first["text"] = json!(stripped);
+            break;
+        }
+    }
+}
+
+fn strip_billing_from_role_items(items: &mut Vec<Value>) {
+    items.retain_mut(|item| {
+        if !matches!(
+            item.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) {
+            return true;
+        }
+        if let Some(raw) = item.get("content").and_then(Value::as_str) {
+            if raw
+                .get(..BILLING_HEADER_PREFIX.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
+            {
+                let stripped = strip_billing_header_line(raw);
+                if stripped.is_empty() {
+                    return false;
+                }
+                item["content"] = json!(stripped);
+            }
+            return true;
+        }
+        if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+            let had_parts = !parts.is_empty();
+            strip_billing_from_blocks(parts);
+            if had_parts && parts.is_empty() {
+                return false;
+            }
+        }
+        true
+    });
+}
+
+pub fn prepare_provider_request(wire: &str, model: &str, body: &mut Value) {
+    let effective_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(model)
+        .to_owned();
+    if let Some(raw) = body.get("system").and_then(Value::as_str) {
+        if raw
+            .get(..BILLING_HEADER_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
+        {
+            let stripped = strip_billing_header_line(raw);
+            if stripped.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("system");
+                }
+            } else {
+                body["system"] = json!(stripped);
+            }
+        }
+    } else if let Some(blocks) = body.get_mut("system").and_then(Value::as_array_mut) {
+        strip_billing_from_blocks(blocks);
+        if blocks.is_empty() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("system");
+            }
+        }
+    }
+    if let Some(raw) = body.get("instructions").and_then(Value::as_str) {
+        if raw
+            .get(..BILLING_HEADER_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
+        {
+            let stripped = strip_billing_header_line(raw);
+            if stripped.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("instructions");
+                }
+            } else {
+                body["instructions"] = json!(stripped);
+            }
+        }
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        strip_billing_from_role_items(messages);
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        strip_billing_from_role_items(input);
+    }
+    if (wire == "responses" || body.get("input").is_some())
+        && is_muse_model(&effective_model)
+        && body.get("tool_choice").and_then(Value::as_str) == Some("none")
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("tools");
+        }
+    }
+    if is_google_model(&effective_model) {
+        if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                if let Some(schema) = tool
+                    .get_mut("function")
+                    .and_then(|f| f.get_mut("parameters"))
+                    .filter(|s| s.is_object())
+                {
+                    crate::schema_refs::break_required_ref_cycles(schema);
+                }
+                for key in ["parameters", "input_schema"] {
+                    if let Some(schema) = tool.get_mut(key).filter(|s| s.is_object()) {
+                        crate::schema_refs::break_required_ref_cycles(schema);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn generate_body(chat: &Value, date: &str, environment: &str) -> Result<Value, String> {
     let (mut system, mut messages, mut results) = (vec![], vec![], vec![]);
     let mut names = std::collections::HashMap::new();
@@ -9,7 +171,10 @@ pub fn generate_body(chat: &Value, date: &str, environment: &str) -> Result<Valu
     {
         let role = m["role"].as_str().unwrap_or("");
         if matches!(role, "system" | "developer") {
-            system.push(text(&m["content"]));
+            let cleaned = strip_billing_header_line(&text(&m["content"]));
+            if !cleaned.is_empty() {
+                system.push(cleaned);
+            }
             continue;
         }
         if role == "tool" {
@@ -88,6 +253,7 @@ pub fn generate_body(chat: &Value, date: &str, environment: &str) -> Result<Valu
     if chat["tool_choice"] == "required" || chat["tool_choice"].is_object() {
         return Err("Command Code Go cannot enforce this tool choice".into());
     }
+    let google = is_google_model(chat["model"].as_str().unwrap_or(""));
     let mut tools = vec![];
     for t in chat["tools"]
         .as_array()
@@ -98,9 +264,18 @@ pub fn generate_body(chat: &Value, date: &str, environment: &str) -> Result<Valu
         if t["type"] != "function" {
             return Err("Command Code Go only supports function tools".into());
         }
-        tools.push(json!({"name":t["function"]["name"],"description":t["function"]["description"].as_str().unwrap_or(""),"input_schema":t["function"]["parameters"]}));
+        let mut input_schema = t["function"]["parameters"].clone();
+        if google && input_schema.is_object() {
+            crate::schema_refs::break_required_ref_cycles(&mut input_schema);
+        }
+        tools.push(json!({"name":t["function"]["name"],"description":t["function"]["description"].as_str().unwrap_or(""),"input_schema":input_schema}));
     }
-    let mut params = json!({"model":chat["model"],"messages":messages,"tools":tools,"system":system.join("\n\n"),"max_tokens":chat["max_completion_tokens"].as_u64().or(chat["max_tokens"].as_u64()).unwrap_or(64000),"stream":true});
+    let max_tokens = chat["max_completion_tokens"]
+        .as_u64()
+        .or(chat["max_tokens"].as_u64())
+        .unwrap_or(64000)
+        .min(200_000);
+    let mut params = json!({"model":chat["model"],"messages":messages,"tools":tools,"system":system.join("\n\n"),"max_tokens":max_tokens,"stream":true});
     for k in ["temperature", "reasoning_effort"] {
         if !chat[k].is_null() {
             params[k] = chat[k].clone();
@@ -319,5 +494,67 @@ mod tests {
             .unwrap()
             .contains("\"cache_write_tokens\":9"));
         s.finish().unwrap();
+    }
+    #[test]
+    fn billing_header_is_stripped_max_tokens_capped_and_muse_tools_dropped() {
+        let line = "x-anthropic-billing-header: cc_version=2.1.327; cch=272b3;";
+        let go_chat = json!({
+            "model": "google/gemini-3.5-flash",
+            "max_tokens": 500_000,
+            "messages": [
+                {"role": "system", "content": format!("{line}\nKeep it concise.")},
+                {"role": "developer", "content": line},
+                {"role": "user", "content": "hi"}
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "tree",
+                    "parameters": {
+                        "$defs": {"Node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}, "required": ["next"]}},
+                        "$ref": "#/$defs/Node"
+                    }
+                }
+            }]
+        });
+        let go_body = generate_body(&go_chat, "2026-12-24", "darwin").unwrap();
+        assert_eq!(go_body["params"]["max_tokens"], 200_000);
+        assert_eq!(go_body["params"]["system"], "Keep it concise.");
+
+        let mut anthropic = json!({
+            "model": "claude-sonnet-5",
+            "system": [
+                {"type": "text", "text": line},
+                {"type": "text", "text": "Agent prompt", "cache_control": {"type": "ephemeral"}}
+            ],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        prepare_provider_request("anthropic", "claude-sonnet-5", &mut anthropic);
+        assert_eq!(
+            anthropic["system"],
+            json!([{"type": "text", "text": "Agent prompt", "cache_control": {"type": "ephemeral"}}])
+        );
+
+        let mut quoted = json!({
+            "model": "claude-sonnet-5",
+            "system": format!("Explain this header:\n{line}"),
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let before = quoted.clone();
+        prepare_provider_request("anthropic", "claude-sonnet-5", &mut quoted);
+        assert_eq!(quoted, before);
+
+        let mut muse = json!({
+            "model": "meta/muse-spark-1.2",
+            "instructions": format!("{line}\nFollow rules."),
+            "input": [{"role": "developer", "content": [{"type": "input_text", "text": line}]}, {"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "name": "t", "parameters": {"type": "object"}}],
+            "tool_choice": "none"
+        });
+        prepare_provider_request("responses", "meta/muse-spark-1.2", &mut muse);
+        assert_eq!(muse["instructions"], "Follow rules.");
+        assert_eq!(muse["input"], json!([{"role": "user", "content": "hi"}]));
+        assert!(muse.get("tools").is_none());
+        assert_eq!(muse["tool_choice"], "none");
     }
 }

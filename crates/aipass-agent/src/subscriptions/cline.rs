@@ -7,12 +7,12 @@ fn headers(request: RequestBuilder, session: &str) -> RequestBuilder {
     request
         .header("HTTP-Referer", "https://cline.bot")
         .header("X-Title", "Cline")
-        .header("User-Agent", "Cline/3.0.68")
-        .header("X-CLIENT-TYPE", "cline-cli")
-        .header("X-CLIENT-VERSION", "3.0.68")
-        .header("X-PLATFORM", "cli")
-        .header("X-PLATFORM-VERSION", "3.0.68")
-        .header("X-CORE-VERSION", "0.0.90")
+        .header("User-Agent", "Cline/0.0.51")
+        .header("X-CLIENT-TYPE", "cline-desktop")
+        .header("X-CLIENT-VERSION", "0.0.51")
+        .header("X-PLATFORM", "Cline Desktop")
+        .header("X-PLATFORM-VERSION", "0.0.51")
+        .header("X-CORE-VERSION", "0.2.2")
         .header("X-IS-MULTIROOT", "false")
         .header("X-Task-ID", session)
 }
@@ -131,12 +131,23 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
         return Ok(());
     }
     let _guard = c.refresh_guard()?;
-    let v = api(
-        headers(c.client.post(format!("{API}/auth/refresh")), &c.session)
-            .json(&json!({"refreshToken":c.auth["refresh"],"grantType":"refresh_token"})),
-    )
-    .await?;
-    c.save(token(&v, &c.auth)?).await
+    let v = crate::subscription_import::reader::PrivateAuth(
+        c.refresh_json(
+            "refresh",
+            headers(c.client.post(format!("{API}/auth/refresh")), &c.session)
+                .json(&json!({"refreshToken":c.auth["refresh"],"grantType":"refresh_token"})),
+        )
+        .await?,
+    );
+    if v.0["success"] == false {
+        return Err("Cline could not complete the account request".into());
+    }
+    let data = if v.0.get("success").is_some() {
+        &v.0["data"]
+    } else {
+        &v.0
+    };
+    c.save(token(data, &c.auth)?).await
 }
 pub(super) async fn models(c: &Context) -> Result<Value> {
     let cloud = api(headers(
@@ -362,5 +373,17 @@ mod tests {
             &models
         )
         .is_err());
+    }
+    #[test]
+    fn desktop_headers_report_cline_desktop_and_core_versions() {
+        let req = headers(Client::new().get(API), "task-123").build().unwrap();
+        let h = req.headers();
+        assert_eq!(h["User-Agent"], "Cline/0.0.51");
+        assert_eq!(h["X-CLIENT-TYPE"], "cline-desktop");
+        assert_eq!(h["X-CLIENT-VERSION"], "0.0.51");
+        assert_eq!(h["X-PLATFORM"], "Cline Desktop");
+        assert_eq!(h["X-PLATFORM-VERSION"], "0.0.51");
+        assert_eq!(h["X-CORE-VERSION"], "0.2.2");
+        assert_eq!(h["X-Task-ID"], "task-123");
     }
 }
