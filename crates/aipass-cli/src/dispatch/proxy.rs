@@ -72,14 +72,15 @@ pub(crate) fn handle_proxy_command(
                 &format!("{} routes", config.routes.len()),
             )
         }
-        ProxyCommand::RouteCreate {
-            name,
-            provider_id,
-            secret_id,
-            inbound_protocol,
-            upstream_protocol,
-            conversion_enabled,
-        } => {
+        ProxyCommand::RouteCreate(args) => {
+            let RouteCreateArgs {
+                name,
+                provider_id,
+                secret_id,
+                inbound_protocol,
+                upstream_protocol,
+                conversion_enabled,
+            } = *args.0;
             let agent = CliAgent::from_parts(vault.clone(), cli_password.clone())?;
             let mut config: ProxyConfig = agent.request(AgentRequest::ServerConfigGet)?;
             let entry: aipass_vault::EntrySummary =
@@ -502,14 +503,15 @@ pub(crate) fn handle_proxy_command(
                 &format!("Switched to group '{}' ({} targets enabled)", group, count),
             )
         }
-        ProxyCommand::TargetAdd {
-            route_id,
-            provider_id,
-            secret_id,
-            group,
-            priority,
-            weight,
-        } => {
+        ProxyCommand::TargetAdd(args) => {
+            let TargetAddArgs {
+                route_id,
+                provider_id,
+                secret_id,
+                group,
+                priority,
+                weight,
+            } = *args.0;
             let agent = CliAgent::from_parts(vault.clone(), cli_password.clone())?;
             let mut config: ProxyConfig = agent.request(AgentRequest::ServerConfigGet)?;
             let entry: aipass_vault::EntrySummary =

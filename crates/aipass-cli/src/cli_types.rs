@@ -1,9 +1,11 @@
 mod credentials;
+mod framed;
 mod updates;
 pub use credentials::{AddArgs, UpdateArgs};
+pub use framed::Framed;
 pub use updates::*;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -35,11 +37,11 @@ pub enum Command {
     },
     Vault {
         #[command(subcommand)]
-        command: VaultCommand,
+        command: Framed<VaultCommand>,
     },
     Secret {
         #[command(subcommand)]
-        command: SecretCommand,
+        command: Framed<SecretCommand>,
     },
     Accounts {
         #[command(subcommand)]
@@ -47,7 +49,7 @@ pub enum Command {
     },
     NativeHost {
         #[command(subcommand)]
-        command: NativeHostCommand,
+        command: Framed<NativeHostCommand>,
     },
     Agent {
         #[command(subcommand)]
@@ -55,7 +57,7 @@ pub enum Command {
     },
     Proxy {
         #[command(subcommand)]
-        command: ProxyCommand,
+        command: Framed<ProxyCommand>,
     },
     /// Unlock the vault with master password
     Unlock,
@@ -66,7 +68,7 @@ pub enum Command {
     },
     /// Add a provider credential to the vault.
     #[command(visible_aliases = ["credential", "credentials"])]
-    Add(AddArgs),
+    Add(Framed<AddArgs>),
     List {
         #[arg(long)]
         provider: Option<String>,
@@ -75,7 +77,7 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-    Update(UpdateArgs),
+    Update(Framed<UpdateArgs>),
     Archive {
         id: Uuid,
     },
@@ -95,16 +97,7 @@ pub enum Command {
         #[arg(long, default_value_t = 15)]
         timeout_seconds: u64,
     },
-    Get {
-        id: Uuid,
-        /// Read this exact key instead of the site's primary key.
-        #[arg(long, conflicts_with = "field", requires = "reveal")]
-        secret_id: Option<String>,
-        #[arg(long)]
-        field: Option<String>,
-        #[arg(long)]
-        reveal: bool,
-    },
+    Get(Framed<GetArgs>),
     Copy {
         id: Uuid,
         #[arg(long, default_value = "api_key")]
@@ -125,32 +118,8 @@ pub enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    Configure {
-        #[arg(value_enum)]
-        tool: ToolArg,
-        id: String,
-        #[arg(long)]
-        secret_id: Option<String>,
-        #[arg(long, value_enum, default_value = "helper")]
-        mode: ConfigureMode,
-        #[arg(long, value_enum)]
-        codex_api_key_mode: Option<CodexApiKeyModeArg>,
-        #[arg(long)]
-        yes: bool,
-    },
-    Switch {
-        #[arg(value_enum)]
-        tool: ToolArg,
-        id: String,
-        #[arg(long)]
-        secret_id: Option<String>,
-        #[arg(long, value_enum, default_value = "helper")]
-        mode: ConfigureMode,
-        #[arg(long, value_enum)]
-        codex_api_key_mode: Option<CodexApiKeyModeArg>,
-        #[arg(long)]
-        yes: bool,
-    },
+    Configure(Framed<ToolSwitchArgs>),
+    Switch(Framed<ToolSwitchArgs>),
     Tool {
         #[command(subcommand)]
         command: ToolCommand,
@@ -158,20 +127,50 @@ pub enum Command {
     Rollback {
         operation_id: Uuid,
     },
-    Sync {
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        #[arg(long)]
-        icloud: bool,
-        #[arg(long)]
-        onedrive: bool,
-        #[arg(long, env = "AIPASS_WEBDAV_URL")]
-        webdav_url: Option<String>,
-        #[arg(long, env = "AIPASS_WEBDAV_USERNAME")]
-        webdav_username: Option<String>,
-        #[arg(long, env = "AIPASS_WEBDAV_PASSWORD")]
-        webdav_password: Option<String>,
-    },
+    Sync(Framed<SyncArgs>),
+}
+
+#[derive(Args)]
+pub struct GetArgs {
+    pub id: Uuid,
+    /// Read this exact key instead of the site's primary key.
+    #[arg(long, conflicts_with = "field", requires = "reveal")]
+    pub secret_id: Option<String>,
+    #[arg(long)]
+    pub field: Option<String>,
+    #[arg(long)]
+    pub reveal: bool,
+}
+
+#[derive(Args)]
+pub struct ToolSwitchArgs {
+    #[arg(value_enum)]
+    pub tool: ToolArg,
+    pub id: String,
+    #[arg(long)]
+    pub secret_id: Option<String>,
+    #[arg(long, value_enum, default_value = "helper")]
+    pub mode: ConfigureMode,
+    #[arg(long, value_enum)]
+    pub codex_api_key_mode: Option<CodexApiKeyModeArg>,
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Args)]
+pub struct SyncArgs {
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    #[arg(long)]
+    pub icloud: bool,
+    #[arg(long)]
+    pub onedrive: bool,
+    #[arg(long, env = "AIPASS_WEBDAV_URL")]
+    pub webdav_url: Option<String>,
+    #[arg(long, env = "AIPASS_WEBDAV_USERNAME")]
+    pub webdav_username: Option<String>,
+    #[arg(long, env = "AIPASS_WEBDAV_PASSWORD")]
+    pub webdav_password: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -224,20 +223,7 @@ pub enum ProxyCommand {
         file: PathBuf,
     },
     RouteList,
-    RouteCreate {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        provider_id: Uuid,
-        #[arg(long)]
-        secret_id: String,
-        #[arg(long, value_enum, default_value = "open_ai_responses")]
-        inbound_protocol: ProxyProtocolArg,
-        #[arg(long, value_enum, default_value = "open_ai_responses")]
-        upstream_protocol: ProxyProtocolArg,
-        #[arg(long, default_value = "false")]
-        conversion_enabled: bool,
-    },
+    RouteCreate(Framed<RouteCreateArgs>),
     RouteDelete {
         route_id: Uuid,
     },
@@ -279,19 +265,7 @@ pub enum ProxyCommand {
     TargetList {
         route_id: Uuid,
     },
-    TargetAdd {
-        route_id: Uuid,
-        #[arg(long)]
-        provider_id: Uuid,
-        #[arg(long)]
-        secret_id: String,
-        #[arg(long)]
-        group: Option<String>,
-        #[arg(long, default_value = "100")]
-        priority: u16,
-        #[arg(long, default_value = "1")]
-        weight: u32,
-    },
+    TargetAdd(Framed<TargetAddArgs>),
     TargetRemove {
         route_id: Uuid,
         target_id: Uuid,
@@ -335,6 +309,37 @@ pub enum ProxyCommand {
         #[arg(long)]
         max_concurrent_requests: Option<u32>,
     },
+}
+
+#[derive(Args)]
+pub struct RouteCreateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub provider_id: Uuid,
+    #[arg(long)]
+    pub secret_id: String,
+    #[arg(long, value_enum, default_value = "open_ai_responses")]
+    pub inbound_protocol: ProxyProtocolArg,
+    #[arg(long, value_enum, default_value = "open_ai_responses")]
+    pub upstream_protocol: ProxyProtocolArg,
+    #[arg(long, default_value = "false")]
+    pub conversion_enabled: bool,
+}
+
+#[derive(Args)]
+pub struct TargetAddArgs {
+    pub route_id: Uuid,
+    #[arg(long)]
+    pub provider_id: Uuid,
+    #[arg(long)]
+    pub secret_id: String,
+    #[arg(long)]
+    pub group: Option<String>,
+    #[arg(long, default_value = "100")]
+    pub priority: u16,
+    #[arg(long, default_value = "1")]
+    pub weight: u32,
 }
 
 #[derive(Clone, ValueEnum)]

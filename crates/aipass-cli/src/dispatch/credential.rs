@@ -9,33 +9,34 @@ pub(crate) fn handle_credential_command(
     let agent = CliAgent::from_parts(vault.clone(), cli_password.clone())?;
 
     match command {
-        Command::Add(AddArgs {
-            title,
-            provider,
-            domain,
-            endpoint,
-            console_url,
-            favicon_url,
-            credential_kind,
-            account_identity,
-            interface,
-            auth,
-            api_key,
-            secret_label,
-            default_model,
-            model_alias,
-            header,
-            quota_label,
-            quota_limit,
-            quota_remaining,
-            quota_reset_at,
-            group,
-            billing_rate,
-            billing_currency,
-            billing_unit_price,
-            notes,
-            tag,
-        }) => {
+        Command::Add(args) => {
+            let AddArgs {
+                title,
+                provider,
+                domain,
+                endpoint,
+                console_url,
+                favicon_url,
+                credential_kind,
+                account_identity,
+                interface,
+                auth,
+                api_key,
+                secret_label,
+                default_model,
+                model_alias,
+                header,
+                quota_label,
+                quota_limit,
+                quota_remaining,
+                quota_reset_at,
+                group,
+                billing_rate,
+                billing_currency,
+                billing_unit_price,
+                notes,
+                tag,
+            } = *args.0;
             let provider_guess = provider.or_else(|| {
                 domain.first().and_then(|domain| {
                     match_provider_by_domain(domain).map(|provider| provider.id.to_string())
@@ -118,36 +119,37 @@ pub(crate) fn handle_credential_command(
                 &format!("{len} providers"),
             )
         }
-        Command::Update(UpdateArgs {
-            id,
-            title,
-            provider,
-            domain,
-            endpoint,
-            console_url,
-            favicon_url,
-            credential_kind,
-            account_identity,
-            interface,
-            auth,
-            api_key,
-            secret_label,
-            default_model,
-            model_alias,
-            header,
-            quota_label,
-            quota_limit,
-            quota_remaining,
-            quota_reset_at,
-            group,
-            billing_rate,
-            billing_currency,
-            billing_unit_price,
-            notes,
-            tag,
-            max_concurrent_requests,
-            supports_websockets,
-        }) => {
+        Command::Update(args) => {
+            let UpdateArgs {
+                id,
+                title,
+                provider,
+                domain,
+                endpoint,
+                console_url,
+                favicon_url,
+                credential_kind,
+                account_identity,
+                interface,
+                auth,
+                api_key,
+                secret_label,
+                default_model,
+                model_alias,
+                header,
+                quota_label,
+                quota_limit,
+                quota_remaining,
+                quota_reset_at,
+                group,
+                billing_rate,
+                billing_currency,
+                billing_unit_price,
+                notes,
+                tag,
+                max_concurrent_requests,
+                supports_websockets,
+            } = *args.0;
             let existing: aipass_vault::EntrySummary =
                 agent.request(AgentRequest::ProviderGet { id })?;
             let domains = if domain.is_empty() {
@@ -273,12 +275,13 @@ pub(crate) fn handle_credential_command(
                 },
             )
         }
-        Command::Get {
-            id,
-            reveal,
-            field,
-            secret_id,
-        } => {
+        Command::Get(args) => {
+            let GetArgs {
+                id,
+                reveal,
+                field,
+                secret_id,
+            } = *args.0;
             if let Some(secret_id) = secret_id {
                 let value: SecretValue =
                     agent.request(AgentRequest::SecretRevealId { id, secret_id })?;
@@ -373,22 +376,15 @@ pub(crate) fn handle_credential_command(
                 .context("failed to run child process")?;
             std::process::exit(status.code().unwrap_or(1));
         }
-        Command::Configure {
-            tool,
-            id,
-            secret_id,
-            mode,
-            codex_api_key_mode,
-            yes,
-        }
-        | Command::Switch {
-            tool,
-            id,
-            secret_id,
-            mode,
-            codex_api_key_mode,
-            yes,
-        } => {
+        Command::Configure(args) | Command::Switch(args) => {
+            let ToolSwitchArgs {
+                tool,
+                id,
+                secret_id,
+                mode,
+                codex_api_key_mode,
+                yes,
+            } = *args.0;
             let id = resolve_entry_id(&agent, &id)?;
             let request = ToolConfigRequest {
                 tool: tool.into(),
@@ -449,14 +445,15 @@ pub(crate) fn handle_credential_command(
             }
             Ok(())
         }
-        Command::Sync {
-            dir,
-            icloud,
-            onedrive,
-            webdav_url,
-            webdav_username,
-            webdav_password,
-        } => {
+        Command::Sync(args) => {
+            let SyncArgs {
+                dir,
+                icloud,
+                onedrive,
+                webdav_url,
+                webdav_username,
+                webdav_password,
+            } = *args.0;
             let selection_count = usize::from(dir.is_some())
                 + usize::from(icloud)
                 + usize::from(onedrive)

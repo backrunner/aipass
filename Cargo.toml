@@ -73,6 +73,15 @@ opt-level = 3
 [profile.dev.package.tiny-skia]
 opt-level = 3
 
+# Clap 4.6 derive builders allocate hundreds of sequential Arg/Command temporaries
+# per subcommand table; enabling LLVM stack-slot coloring in dev/test keeps
+# unoptimized CLI parsing well within Windows's 1 MiB main-thread stack.
+[profile.dev.package.clap_builder]
+opt-level = 1
+
+[profile.dev.package.aipass-cli]
+opt-level = 1
+
 [patch."https://github.com/sonorahq/gpui"]
 gpui_apple = { path = "vendor/gpui_apple" }
 gpui_wgpu = { path = "vendor/gpui_wgpu" }

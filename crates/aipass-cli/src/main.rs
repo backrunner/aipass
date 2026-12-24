@@ -45,29 +45,48 @@ mod tests {
 
     #[test]
     fn argument_parsing_fits_the_windows_main_thread_stack() {
-        // Windows executable main threads have a 1 MiB stack. Test threads are
-        // larger by default and otherwise conceal oversized clap derive frames.
+        // Windows executable main threads have a 1 MiB stack (minus OS/guard
+        // reserves). Enforcing a 512 KiB budget catches oversized Clap derive
+        // frames with 2x headroom before they can overflow on Windows x86_64.
         std::thread::Builder::new()
             .name("cli-parser-small-stack".into())
-            .stack_size(1024 * 1024)
+            .stack_size(512 * 1024)
             .spawn(|| {
                 let cli = Cli::try_parse_from(["aipass", "init"]).unwrap();
                 assert!(matches!(cli.command, Command::Init { .. }));
                 let cli = Cli::try_parse_from([
-                    "aipass", "credential", "--title", "small-stack", "--interface",
-                    "openai-compatible", "--auth", "bearer", "--api-key", "fixture-key",
+                    "aipass",
+                    "credential",
+                    "--title",
+                    "small-stack",
+                    "--interface",
+                    "openai-compatible",
+                    "--auth",
+                    "bearer",
+                    "--api-key",
+                    "fixture-key",
                 ])
                 .unwrap();
-                assert!(matches!(cli.command, Command::Add(AddArgs { title, .. }) if title == "small-stack"));
+                assert!(matches!(&cli.command, Command::Add(args) if args.title == "small-stack"));
                 let cli = Cli::try_parse_from([
-                    "aipass", "update", ENTRY_ID, "--max-concurrent-requests", "0",
-                    "--supports-websockets", "false",
+                    "aipass",
+                    "update",
+                    ENTRY_ID,
+                    "--max-concurrent-requests",
+                    "0",
+                    "--supports-websockets",
+                    "false",
                 ])
                 .unwrap();
-                assert!(matches!(cli.command, Command::Update(UpdateArgs {
-                    max_concurrent_requests: Some(0), supports_websockets: Some(false), ..
-                })));
-                let update = Cli::try_parse_from(["aipass", "self-update", "install", "--yes", "--json"]).unwrap();
+                assert!(matches!(
+                    &cli.command,
+                    Command::Update(args)
+                        if args.max_concurrent_requests == Some(0)
+                            && args.supports_websockets == Some(false)
+                ));
+                let update =
+                    Cli::try_parse_from(["aipass", "self-update", "install", "--yes", "--json"])
+                        .unwrap();
                 assert!(matches!(update.command, Command::SelfUpdate(_)));
                 let version = Cli::try_parse_from(["aipass", "--version"]).err().unwrap();
                 assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
@@ -120,14 +139,14 @@ mod tests {
         ])
         .expect("repeatable endpoints should parse");
 
-        let Command::Add(AddArgs {
+        let Command::Add(args) = cli.command else {
+            panic!("expected add command");
+        };
+        let AddArgs {
             endpoint,
             console_url,
             ..
-        }) = cli.command
-        else {
-            panic!("expected add command");
-        };
+        } = *args.0;
         let endpoints = endpoints_from_cli(endpoint, console_url).expect("valid endpoints");
         assert_eq!(endpoints.len(), 4);
         assert_eq!(endpoints[0].id, "api");
@@ -168,7 +187,7 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["aipass", "switch", tool, ENTRY_ID])
                 .expect("supported agent application should parse");
-            assert!(matches!(cli.command, Command::Switch { .. }));
+            assert!(matches!(cli.command, Command::Switch(_)));
         }
     }
 

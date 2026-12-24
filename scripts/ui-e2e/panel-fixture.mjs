@@ -1,10 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test as base } from "@playwright/test";
+import { testExecutable } from "../cargo-test-artifacts.mjs";
 
 // Run the shipped embedded panel and real Agent handlers against the existing
 // Rust fixture. It owns a temporary vault, loopback ports and temporary tool homes.
@@ -20,10 +21,16 @@ export const test = base.extend({
     const { stdout } = await promisify(execFile)("cargo", [
       "test", "-p", "aipass-agent", "--lib", "--no-run", "--message-format=json",
     ], { maxBuffer: 16 * 1024 * 1024 });
-    const artifact = stdout.trim().split("\n").map(line => JSON.parse(line))
-      .find(row => row.target?.name === "aipass_agent" && row.executable);
-    if (!artifact) throw new Error("Cargo did not build the Agent test executable");
-    await use(artifact.executable);
+    const built = testExecutable(stdout, "aipass_agent");
+    const directory = await mkdtemp(join(tmpdir(), "aipass-panel-bin-"));
+    const isolated = join(directory, basename(built));
+    await copyFile(built, isolated);
+    if (process.platform !== "win32") await chmod(isolated, 0o755);
+    try {
+      await use(isolated);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   }, { scope: "worker", timeout: 15 * 60_000 }],
 
   panel: async ({ fixtureBinary }, use) => {

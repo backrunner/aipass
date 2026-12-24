@@ -20,20 +20,20 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         Command::Doctor => misc::handle_doctor(json, vault, cli_password),
         Command::Completions { shell } => misc::handle_completions(shell),
         Command::Vault { command } => {
-            vault::handle_vault_command(json, vault, cli_password, command)
+            vault::handle_vault_command(json, vault, cli_password, *command.0)
         }
         Command::Secret { command } => {
-            secret::handle_secret_command(json, vault, cli_password, command)
+            secret::handle_secret_command(json, vault, cli_password, *command.0)
         }
         Command::Accounts { command } => {
             accounts::handle_accounts_command(json, vault, cli_password, command)
         }
-        Command::NativeHost { command } => misc::handle_native_host_command(json, command),
+        Command::NativeHost { command } => misc::handle_native_host_command(json, *command.0),
         Command::Agent { command } => {
             misc::handle_agent_command(json, vault, cli_password, command)
         }
         Command::Proxy { command } => {
-            proxy::handle_proxy_command(json, vault, cli_password, command)
+            proxy::handle_proxy_command(json, vault, cli_password, *command.0)
         }
         Command::Unlock => misc::handle_unlock(json, vault, cli_password),
         Command::Lock => misc::handle_lock(json, vault, cli_password),
@@ -46,15 +46,15 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         | Command::Delete { .. }
         | Command::Search { .. }
         | Command::Probe { .. }
-        | Command::Get { .. }
+        | Command::Get(_)
         | Command::Copy { .. }
         | Command::Env { .. }
         | Command::Exec { .. }
         | Command::Inject { .. }
-        | Command::Configure { .. }
-        | Command::Switch { .. }
+        | Command::Configure(_)
+        | Command::Switch(_)
         | Command::Rollback { .. }
-        | Command::Sync { .. } => {
+        | Command::Sync(_) => {
             credential::handle_credential_command(json, vault, cli_password, cli.command)
         }
     }

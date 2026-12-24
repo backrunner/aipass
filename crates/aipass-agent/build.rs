@@ -14,7 +14,7 @@ fn main() {
         "vite.config.ts",
         "vitest.config.ts",
         "index.html",
-        "../../patches",
+        "../../pnpm-workspace.yaml",
         "../../packages/ui/src",
         "../../packages/ui/package.json",
         "../../packages/schemas/src",
@@ -22,6 +22,10 @@ fn main() {
         "../desktop-native/assets/aipass-logo.png",
     ] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
+    }
+    let patches = root.join("../../patches");
+    if patches.exists() {
+        println!("cargo:rerun-if-changed={}", patches.display());
     }
     let manifest = fs::read_to_string(root.join("embedded/source.sha256"))
         .expect("Build the Svelte panel first: pnpm --filter @aipass/control-panel build");
