@@ -25,8 +25,8 @@ aipass-sync = { path = "../aipass-sync" }
 aipass-vault = { path = "../aipass-vault" }
 wasmi = { version = "2.0.2", default-features = false, features = ["std", "stable", "validate", "portable-dispatch"] }
 wasmi_wasi = "2.0.2"
-wasmparser = { version = "0.228", default-features = false, features = ["validate"] }
-object = { version = "0.40", default-features = false, features = ["read_core", "elf", "macho", "pe", "unaligned"] }
+wasmparser = { version = "0.264", default-features = false, features = ["validate"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho", "pe", "unaligned"] }
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true
@@ -59,7 +59,7 @@ tokio-rustls = "0.26"
 rustls = "0.23"
 rustls-pemfile = "2"
 rcgen = "0.14"
-if-addrs = "0.15"
+if-addrs = "0.16"
 rand_core.workspace = true
 aes-gcm = "0.10"
 rsa = "0.9"

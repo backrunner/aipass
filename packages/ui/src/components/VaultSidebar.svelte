@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Archive, Bot, Inbox, Server, ShieldCheck, Sparkles, Star, Terminal, Trash2, Wifi } from "lucide-svelte";
+  import { Archive, Bot, Inbox, Server, ShieldCheck, Sparkles, Star, Terminal, Trash2, Wifi } from "@lucide/svelte";
 
   import { t } from "../i18n";
   import SidebarItem from "./SidebarItem.svelte";

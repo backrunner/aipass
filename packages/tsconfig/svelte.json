@@ -1,6 +1,6 @@
 {
   "extends": "./base.json",
   "compilerOptions": {
-    "types": ["svelte"]
+    "types": ["svelte", "node"]
   }
 }

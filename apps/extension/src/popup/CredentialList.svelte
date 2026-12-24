@@ -9,7 +9,7 @@
     interfaceLabel,
   } from "@aipass/ui";
   import { t } from "@aipass/ui/i18n";
-  import { Check, Eye, EyeOff, KeyRound, Pencil, Plus, Trash2 } from "lucide-svelte";
+  import { Check, Eye, EyeOff, KeyRound, Pencil, Plus, Trash2 } from "@lucide/svelte";
   import { onDestroy } from "svelte";
   import type { CredentialWriteRequest } from "../native-client";
   import { parseHttpEndpoint } from "../provider-endpoint";

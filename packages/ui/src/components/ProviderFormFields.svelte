@@ -3,7 +3,7 @@
   import { scrollMask } from "../actions/scrollMask";
   import type { AuthScheme, InterfaceType } from "@aipass/schemas";
   import { authSchemeCompatibleWithInterface, providerDefinitions } from "@aipass/schemas";
-  import { ChevronDown, Eye, EyeOff, Plus, X } from "lucide-svelte";
+  import { ChevronDown, Eye, EyeOff, Plus, X } from "@lucide/svelte";
   import { DropdownMenu } from "bits-ui";
   import { onMount, tick } from "svelte";
 

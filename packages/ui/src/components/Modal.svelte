@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Dialog } from "bits-ui";
-  import { X } from "lucide-svelte";
+  import { X } from "@lucide/svelte";
   import { scrollMask } from "../actions/scrollMask";
   import { t } from "../i18n";
   import IconButton from "./IconButton.svelte";

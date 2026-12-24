@@ -1,7 +1,7 @@
 <script lang="ts">
   import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
   import { faGithub } from '@fortawesome/free-brands-svg-icons/faGithub';
-  import { ArrowRight, ArrowUpRight, Download, KeyRound, Lock, MousePointerClick, ShieldCheck, Terminal } from 'lucide-svelte';
+  import { ArrowRight, ArrowUpRight, Download, KeyRound, Lock, MousePointerClick, ShieldCheck, Terminal } from '@lucide/svelte';
   import { ThemeToggle } from 'svedocs/theme';
   import { createThemeContext } from 'svedocs/theme/headless';
   import config from 'virtual:svedocs/config';

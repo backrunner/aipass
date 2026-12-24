@@ -26,7 +26,10 @@ fn shape(bytes: &[u8]) -> Result<u32> {
             FunctionSection(r) => r.count() <= 16384,
             ImportSection(r) => {
                 ensure!(r.count() <= 256, "Too many WASI imports");
-                for import in r {
+                let mut count = 0usize;
+                for import in r.into_imports() {
+                    count += 1;
+                    ensure!(count <= 256, "Too many WASI imports");
                     let i = import?;
                     ensure!(
                         i.module == "wasi_snapshot_preview1"

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Select } from "bits-ui";
-  import { Check, ChevronDown } from "lucide-svelte";
+  import { Check, ChevronDown } from "@lucide/svelte";
 
   import { t } from "../i18n";
   import { scrollMask } from "../actions/scrollMask";

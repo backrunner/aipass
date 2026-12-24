@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { ArrowUpRight, Download, LoaderCircle, MonitorDown } from 'lucide-svelte';
+  import { ArrowUpRight, Download, LoaderCircle, MonitorDown } from '@lucide/svelte';
 
   interface ReleaseAsset {
     name: string;

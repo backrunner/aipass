@@ -4,7 +4,7 @@
   import Badge from "./Badge.svelte";
   import Button from "./Button.svelte";
   import { ContextMenu, Switch } from "bits-ui";
-  import { AlertTriangle, Pencil, Plus, Server, Trash2 } from "lucide-svelte";
+  import { AlertTriangle, Pencil, Plus, Server, Trash2 } from "@lucide/svelte";
 
   import { t } from "../i18n";
   import type { MaybePromise } from "../types";

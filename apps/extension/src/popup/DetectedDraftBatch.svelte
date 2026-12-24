@@ -2,7 +2,7 @@
   import { authSchemeCompatibleWithInterface, providerDefinitions, type AuthScheme, type InterfaceType, type ProviderKind } from "@aipass/schemas";
   import { authLabel, Banner, Button, IconButton, interfaceLabel, ProviderIcon } from "@aipass/ui";
   import { t } from "@aipass/ui/i18n";
-  import { Ban, X } from "lucide-svelte";
+  import { Ban, X } from "@lucide/svelte";
 
   import type { DraftItem } from "./types";
 

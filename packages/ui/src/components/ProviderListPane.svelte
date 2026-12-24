@@ -8,7 +8,7 @@
   import SearchField from "./SearchField.svelte";
   import ProviderIcon from "./ProviderIcon.svelte";
   import { ContextMenu, DropdownMenu } from "bits-ui";
-  import { ChevronRight, KeyRound, Plug, Plus, Puzzle, RefreshCw, SlidersHorizontal, Star, Trash2 } from "lucide-svelte";
+  import { ChevronRight, KeyRound, Plug, Plus, Puzzle, RefreshCw, SlidersHorizontal, Star, Trash2 } from "@lucide/svelte";
 
   import ProviderEmptyState from "./ProviderEmptyState.svelte";
   import { t } from "../i18n";

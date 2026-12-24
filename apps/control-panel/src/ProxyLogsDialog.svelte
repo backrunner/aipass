@@ -1,7 +1,7 @@
 <script lang="ts">
   import { scrollMask, Button, IconButton } from "@aipass/ui";
   import { Dialog } from "bits-ui";
-  import { FileText, X } from "lucide-svelte";
+  import { FileText, X } from "@lucide/svelte";
   import { tick } from "svelte";
   import type { Snapshot } from "./types";
 

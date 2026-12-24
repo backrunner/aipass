@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { Combobox } from "bits-ui";
-  import { Check, ChevronDown, Search } from "lucide-svelte";
+  import { Check, ChevronDown, Search } from "@lucide/svelte";
   import type { ProviderEntry, SecretRef } from "@aipass/schemas";
   import { secretInterfaceType } from "@aipass/schemas";
   import { scrollMask } from "../actions/scrollMask";

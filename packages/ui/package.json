@@ -29,18 +29,19 @@
     "@aipass/schemas": "workspace:*"
   },
   "peerDependencies": {
-    "bits-ui": "^2.13.0",
-    "lucide-svelte": "^0.555.0",
-    "svelte": "^5.38.0"
+    "@lucide/svelte": "^1.96.0",
+    "bits-ui": "^2.24.3",
+    "svelte": "^5.63.0"
   },
   "devDependencies": {
     "@aipass/tsconfig": "workspace:*",
-    "bits-ui": "^2.13.0",
-    "lucide-svelte": "^0.555.0",
-    "sass": "^1.100.0",
-    "svelte": "^5.38.0",
-    "svelte-check": "^4.3.4",
-    "typescript": "^5.9.3",
-    "vitest": "^4.0.13"
+    "@lucide/svelte": "^1.96.0",
+    "@types/node": "^26.6.12",
+    "bits-ui": "^2.24.3",
+    "sass": "^2.3.0",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
   }
 }

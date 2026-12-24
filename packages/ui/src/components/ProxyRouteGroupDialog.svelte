@@ -10,7 +10,7 @@
   import ProxyCredentialPicker from "./ProxyCredentialPicker.svelte";
   import SwitchField from "./SwitchField.svelte";
   import { Dialog, Switch } from "bits-ui";
-  import { AlertTriangle, ChevronDown, ChevronUp, GripVertical, KeyRound, Trash2, X } from "lucide-svelte";
+  import { AlertTriangle, ChevronDown, ChevronUp, GripVertical, KeyRound, Trash2, X } from "@lucide/svelte";
 
   import { t } from "../i18n";
   import type { MaybePromise } from "../types";

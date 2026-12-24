@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, Copy, Eye, EyeOff, KeyRound, Trash2 } from "lucide-svelte";
+  import { Check, Copy, Eye, EyeOff, KeyRound, Trash2 } from "@lucide/svelte";
 
   import IconButton from "./IconButton.svelte";
 

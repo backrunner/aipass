@@ -31,7 +31,7 @@
   } from "@aipass/ui";
   import { applyLanguageSettings, t } from "@aipass/ui/i18n";
   import type { NativeSessionStatus } from "../native-client";
-  import { Ban, Check, Copy, ExternalLink, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, Search, Trash2, X } from "lucide-svelte";
+  import { Ban, Check, Copy, ExternalLink, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, Search, Trash2, X } from "@lucide/svelte";
   import { onDestroy } from "svelte";
 
   import { siteUrlForEntry } from "../entry-site-url";
