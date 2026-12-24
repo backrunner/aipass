@@ -250,8 +250,8 @@ impl Sessions {
             .get_mut(&digest(token))
             .ok_or_else(denied)?
             .preview
-            .take()
-            .filter(|p| p.id == id && p.created.elapsed() < Duration::from_secs(300))
+            .take_if(|p| p.id == id)
+            .filter(|p| p.created.elapsed() < Duration::from_secs(300))
             .ok_or_else(|| super::invalid("Preview expired. Preview the change again."))
     }
 }

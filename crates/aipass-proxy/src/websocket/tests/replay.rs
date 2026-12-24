@@ -1,4 +1,50 @@
 use super::*;
+
+#[tokio::test]
+async fn rate_limited_handshake_keeps_retry_after_and_skips_the_alias() {
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spare = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut route = test_route(format!("http://{}", first.local_addr().unwrap()));
+    let mut alias = route.targets[0].clone();
+    alias.config.id = Uuid::new_v4();
+    alias.config.priority = 1;
+    alias.config.base_url = format!("http://{}", spare.local_addr().unwrap());
+    route.config.retry.max_attempts = 2;
+    route.targets.push(alias);
+    let server = tokio::spawn(async move {
+        let (socket, _) = first.accept().await.unwrap();
+        let result = accept_hdr_async(socket, |_: &Request<()>, _| {
+            Err(Response::builder()
+                .status(429)
+                .header("retry-after", "172800")
+                .body(Some("slow down".into()))
+                .unwrap())
+        })
+        .await;
+        assert!(result.is_err());
+    });
+    let (proxy, _, _dir) = start_proxy(vec![route], direct());
+    for _ in 0..2 {
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+            connect(&proxy, "/v1/responses", LOCAL_TOKEN).await
+        else {
+            panic!("expected HTTP 429")
+        };
+        assert_eq!(response.status(), 429);
+        assert!(
+            response.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 86400
+        );
+    }
+    server.await.unwrap();
+    no_upstream_request(&spare, Duration::from_millis(40))
+        .await
+        .unwrap();
+}
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // Desktop port discovery may open TCP sockets or issue unauthenticated root

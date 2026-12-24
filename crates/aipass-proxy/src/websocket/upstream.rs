@@ -23,6 +23,7 @@ pub(crate) enum ForwardOutcome {
     Response(Response<BoxBody>),
     HttpFallback(Option<capability::Evidence>),
     Rejected(StatusCode),
+    Denied(StatusCode),
 }
 
 /// HTTP fallback is explicit and only possible before submission.
@@ -125,6 +126,13 @@ pub(crate) async fn forward(mut ctx: RequestContext<'_>) -> ForwardOutcome {
         Err((error, repeated)) => {
             let status = error.status();
             diagnostic.log("bridge_handshake_failed", Some(status), None);
+            match error {
+                HandshakeError::Denied(status) => return ForwardOutcome::Denied(status),
+                HandshakeError::RateLimited(delay) => {
+                    mark_rate_limited(ctx.state, ctx.target, delay, &ctx.route.config.retry)
+                }
+                _ => {}
+            }
             if !error.permits_fallback() {
                 return ForwardOutcome::Rejected(status);
             }

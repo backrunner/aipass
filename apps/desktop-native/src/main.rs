@@ -469,7 +469,7 @@ fn main() {
                 aipass_desktop_platform::clipboard::invalidate();
                 cx.background_executor().spawn(async move {
                     if let Some(size) = size { let _ = aipass_desktop_native::shell::geometry::save(size); }
-                    if let Some(shell) = shell { if !shell.stopped() { let _ = shell.quit(); } }
+                    if let Some(shell) = shell { if !shell.stopped() && !shell.gate.suspended() { let _ = shell.quit(); } }
                     let _ = aipass_desktop_platform::clipboard::clear_now();
                 })
             }).detach();

@@ -7,6 +7,8 @@ use futures_util::SinkExt;
 mod bridge;
 pub(super) mod capability;
 use capability::{ConnectContext, HandshakeError};
+mod handshake;
+use handshake::{connect_upstream, upstream_headers};
 mod keepalive;
 pub(super) mod pool;
 mod probe;
@@ -71,6 +73,9 @@ pub(super) async fn handle_request(
     // including when sibling targets use HTTP or a different protocol.
     let fallback_route = route.clone();
     let fallback_pool = Arc::new(pool::Pool::default());
+    if let Some(wait) = rate_limit::all_limited(&state, &route.targets) {
+        return rate_limit::limited_response(wait);
+    }
     // Limited routes must select/admit each generation, not pin an idle socket
     // to a provider that may be full when the next response.create arrives.
     if model_routes::model_id(&route).is_some()
@@ -109,6 +114,7 @@ pub(super) async fn handle_request(
     let started_at = now_unix();
     let mut attempts = 0_u8;
     let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut denied = false;
     let mut failure_target = route
         .targets
         .iter()
@@ -129,6 +135,9 @@ pub(super) async fn handle_request(
             for mut target in
                 select_route_targets_with_affinity(&state, &route, session_key.as_deref())
             {
+                if rate_limit::all_limited(&state, [&target]).is_some() {
+                    continue;
+                }
                 if hold_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                     break 'hold;
                 }
@@ -198,6 +207,16 @@ pub(super) async fn handle_request(
                             target.config.provider_entry_id,
                             target.config.secret_id.clone(),
                         ));
+                        match error {
+                            HandshakeError::Denied(_) => {
+                                denied = true;
+                                break 'hold;
+                            }
+                            HandshakeError::RateLimited(delay) => {
+                                mark_rate_limited(&state, &target, delay, &route.config.retry)
+                            }
+                            _ => {}
+                        }
                         if error.permits_fallback() {
                             let evidence = repeated
                                 .then(|| {
@@ -281,7 +300,8 @@ pub(super) async fn handle_request(
     }
     // Only handshakes have been attempted. Bridge on transport rejection;
     // auth/rate errors remain visible, and an exhausted hold budget stays final.
-    if HandshakeError::from_status(last_status).permits_fallback()
+    if !denied
+        && HandshakeError::from_status(last_status).permits_fallback()
         && !hold_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
     {
         state.usage.log_diagnostic("info", format!(
@@ -326,127 +346,12 @@ pub(super) async fn handle_request(
         format!("WebSocket upstream handshake failed ({last_status})"),
     );
     // Keep HTTP rejection visible so SDKs can apply their own WS fallback.
+    if last_status == StatusCode::TOO_MANY_REQUESTS {
+        if let Some(wait) = rate_limit::all_limited(&state, &route.targets) {
+            return rate_limit::limited_response(wait);
+        }
+    }
     error_response(last_status, "all WebSocket upstream handshakes failed")
-}
-
-async fn connect_upstream(
-    client: &reqwest::Client,
-    incoming_headers: &HeaderMap,
-    query: Option<&str>,
-    target: &ResolvedTarget,
-    diagnostic: Option<&WsDiagnostic<'_>>,
-) -> Result<(reqwest::Upgraded, HeaderMap), HandshakeError> {
-    let path = if target.config.auth_scheme == "azure_api_key" {
-        "/responses"
-    } else {
-        "/v1/responses"
-    };
-    let url = upstream_url_with_query(&target.config.base_url, path, query)
-        .map_err(|_| HandshakeError::Transport(StatusCode::BAD_GATEWAY))?;
-    let mut headers =
-        upstream_headers(incoming_headers, target).map_err(HandshakeError::Rejected)?;
-    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
-    headers.insert(
-        header::SEC_WEBSOCKET_KEY,
-        HeaderValue::from_str(&key).unwrap(),
-    );
-    headers.insert(
-        header::SEC_WEBSOCKET_VERSION,
-        HeaderValue::from_static("13"),
-    );
-    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-    connect_with_headers(client, url, headers, &key, diagnostic, target).await
-}
-
-fn upstream_headers(
-    incoming_headers: &HeaderMap,
-    target: &ResolvedTarget,
-) -> Result<HeaderMap, StatusCode> {
-    let mut headers =
-        build_upstream_headers(incoming_headers, target, ProxyProtocol::OpenAiResponses)
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    // Never allow local credentials hidden in browser subprotocols to escape.
-    // Native OpenAI clients authenticate using the existing local token headers.
-    headers.remove(header::SEC_WEBSOCKET_PROTOCOL);
-    headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
-    headers.remove(header::SEC_WEBSOCKET_ACCEPT);
-    headers.remove(header::SEC_WEBSOCKET_KEY);
-    headers.remove(header::SEC_WEBSOCKET_VERSION);
-    headers.remove(header::CONTENT_TYPE);
-    headers.remove(header::CONTENT_LENGTH);
-    headers
-        .entry("openai-beta")
-        .or_insert(HeaderValue::from_static("responses_websockets=2026-02-06"));
-    Ok(headers)
-}
-
-async fn connect_with_headers(
-    client: &reqwest::Client,
-    url: String,
-    headers: HeaderMap,
-    key: &str,
-    diagnostic: Option<&WsDiagnostic<'_>>,
-    target: &ResolvedTarget,
-) -> Result<(reqwest::Upgraded, HeaderMap), HandshakeError> {
-    let response = client
-        .get(url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|err| {
-            if let Some(diagnostic) = diagnostic {
-                diagnostic.log("connect_failed", None, Some(&err));
-            }
-            HandshakeError::Transport(StatusCode::BAD_GATEWAY)
-        })?;
-    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
-        let status = response.status();
-        if let Some(diagnostic) = diagnostic {
-            diagnostic.log("http_rejected", Some(status), None);
-            let detail = diagnostics::upstream::read_error(response, target, &[]).await;
-            diagnostic.store.log_upstream_error(
-                diagnostic.request_id,
-                diagnostic.route_id,
-                &target.config,
-                status,
-                "websocket",
-                &detail,
-            );
-        }
-        return Err(if status.is_client_error() || status.is_server_error() {
-            HandshakeError::from_status(status)
-        } else {
-            HandshakeError::Transport(StatusCode::BAD_GATEWAY)
-        });
-    }
-    let headers = response.headers();
-    if !connection_header_names(headers).contains(&header::UPGRADE)
-        || !headers
-            .get(header::UPGRADE)
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
-        || !headers
-            .get(header::SEC_WEBSOCKET_ACCEPT)
-            .is_some_and(|v| v.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes())
-        || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
-        || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
-    {
-        if let Some(diagnostic) = diagnostic {
-            diagnostic.log("invalid_upgrade", Some(response.status()), None);
-        }
-        return Err(HandshakeError::Transport(StatusCode::BAD_GATEWAY));
-    }
-    let headers = headers.clone();
-    let upgraded = response.upgrade().await.map_err(|err| {
-        if let Some(diagnostic) = diagnostic {
-            diagnostic.log("upgrade_failed", None, Some(&err));
-        }
-        HandshakeError::Transport(StatusCode::BAD_GATEWAY)
-    })?;
-    if let Some(diagnostic) = diagnostic {
-        diagnostic.log("connected", Some(StatusCode::SWITCHING_PROTOCOLS), None);
-    }
-    Ok((upgraded, headers))
 }
 
 async fn relay(
@@ -710,7 +615,15 @@ impl SessionUsage {
         if self.active.len() + self.pending.values().map(VecDeque::len).sum::<usize>() >= 1024 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let Some(recovery) = RecoveryPermit::acquire(&self.state, self.target.config.id) else {
+        if quota_exhausted(
+            &self.state,
+            self.route_id,
+            &self.target,
+            value["model"].as_str(),
+        ) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let Some(recovery) = RecoveryPermit::acquire(&self.state, &self.target) else {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         };
         let Some(provider_permit) = ProviderPermit::acquire(&self.state, &self.target) else {
@@ -853,6 +766,8 @@ impl SessionUsage {
                 StatusCode::OK
             } else if kind == "response.cancelled" {
                 StatusCode::BAD_REQUEST
+            } else if rejection::rate_limited(value) {
+                StatusCode::TOO_MANY_REQUESTS
             } else {
                 StatusCode::BAD_GATEWAY
             };
@@ -890,7 +805,13 @@ impl SessionUsage {
                 .and_then(|v| u16::try_from(v).ok())
                 .and_then(|v| StatusCode::from_u16(v).ok())
                 .filter(|status| status.is_client_error() || status.is_server_error())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+                .unwrap_or_else(|| {
+                    if rejection::rate_limited(value) {
+                        StatusCode::TOO_MANY_REQUESTS
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    }
+                });
             self.advance_lane(&request.stream_id);
             self.finish(request, TokenUsage::default(), status, Some(false), false);
         }
@@ -917,6 +838,8 @@ impl SessionUsage {
                 request.started,
                 request.response_id.as_deref(),
             );
+        } else if outcome == Some(false) && status == StatusCode::TOO_MANY_REQUESTS {
+            mark_rate_limited(&self.state, &self.target, None, &self.retry);
         } else if !transport_failure && outcome == Some(false) && status_affects_circuit(status) {
             mark_failure(&self.state, self.target.config.id, &self.retry);
         }

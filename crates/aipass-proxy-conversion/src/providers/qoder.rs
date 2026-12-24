@@ -309,6 +309,9 @@ impl QoderStream {
         Ok(out)
     }
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        if self.chat.done {
+            return Ok(vec![]);
+        }
         let lines = self.lines.push(data)?;
         self.decode(lines)
     }
@@ -326,6 +329,17 @@ impl QoderStream {
             }
             let env: Value =
                 serde_json::from_str(data).map_err(|_| "invalid Qoder stream envelope")?;
+            let parsed = env["body"].as_str().map(serde_json::from_str::<Value>);
+            let code = parsed
+                .as_ref()
+                .and_then(|body| body.as_ref().ok())
+                .and_then(|body| body.get("code"));
+            if code.is_some_and(|v| v == 406 || v == "406")
+                || (env["statusCodeValue"] == 406 && code.is_none())
+            {
+                out.extend(self.chat.stop("content_filter", self.usage.take())?);
+                break;
+            }
             if env["statusCodeValue"].as_u64().is_some_and(|n| n != 200) {
                 let code = env["statusCodeValue"].as_u64().unwrap_or(502);
                 self.status = Some(if (400..600).contains(&code) {
@@ -335,9 +349,9 @@ impl QoderStream {
                 });
                 return Err("Qoder returned a stream error".into());
             }
-            let inner = env["body"].as_str().ok_or("Qoder stream body missing")?;
-            let chunk: Value =
-                serde_json::from_str(inner).map_err(|_| "invalid Qoder stream chunk")?;
+            let chunk = parsed
+                .ok_or("Qoder stream body missing")?
+                .map_err(|_| "invalid Qoder stream chunk")?;
             let d = &chunk["choices"][0]["delta"];
             if let Some(s) = d["reasoning_content"].as_str() {
                 out.extend(self.chat.delta(json!({"reasoning_content":s})));
@@ -391,8 +405,14 @@ impl QoderStream {
         Ok(out)
     }
     pub fn finish(&mut self) -> Result<Vec<Vec<u8>>, String> {
+        if self.chat.done {
+            return Ok(vec![]);
+        }
         let lines = self.lines.finish();
         let mut out = self.decode(lines)?;
+        if self.chat.done {
+            return Ok(out);
+        }
         if self.in_call || self.finish.is_empty() {
             return Err("Qoder reply ended before completion".into());
         }
@@ -430,6 +450,44 @@ impl super::ProviderStream for QoderStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filtered_frame_seals_the_stream_even_after_partial_tool_text() {
+        let frame = |status, body: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"statusCodeValue":status,"body":body})
+            )
+        };
+        for denied in [
+            frame(406, "blocked"),
+            frame(200, r#"{"code":"406"}"#),
+            frame(200, r#"{"code":406}"#),
+        ] {
+            let mut stream = QoderStream::new("m", "id");
+            stream
+                .push(
+                    frame(
+                        200,
+                        r#"{"choices":[{"delta":{"content":"<tool_call>partial"}}]}"#,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            let frames = denied
+                + &frame(
+                    200,
+                    r#"{"choices":[{"delta":{"content":"unexpected"},"finish_reason":"stop"}]}"#,
+                );
+            let data = String::from_utf8(stream.push(frames.as_bytes()).unwrap().concat()).unwrap();
+            assert!(data.contains(r#""finish_reason":"content_filter""#));
+            assert!(!data.contains("unexpected"));
+            assert!(stream.finish().unwrap().is_empty());
+        }
+        let mut stream = QoderStream::new("m", "id");
+        assert!(stream
+            .push(frame(406, r#"{"code":"416"}"#).as_bytes())
+            .is_err());
+    }
     #[test]
     fn cache_marks_follow_the_native_user_turn_and_never_move_onto_tool_results() {
         let chat = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"answer"},{"role":"user","content":[{"type":"text","text":"second"},{"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}}]}]});

@@ -36,12 +36,12 @@ GitHub release workflow 新增必需 secret `APPLE_PROVISIONING_PROFILE_BASE64`�
 
 此 profile 授权 App 使用 CloudKit，不负责部署 schema。Developer ID 发布包连接 **Production**，不会读取 Development 数据；本地 Development 部署成功不能替代 Production schema 或 profile 配置。
 
-本地发布候选可设置 `APPLE_PROVISIONING_PROFILE` 指向该文件，随后运行 `scripts/prepare-tauri-macos-release-config.mjs`。脚本只解码、校验并生成构建输入，不修改 Apple 账户。它检查 Team、App ID、平台、有效期、Developer ID 类型、容器、CloudKit 与 production APNs 权限。
+本地发布候选可设置 `APPLE_PROVISIONING_PROFILE` 指向该文件，随后运行 `scripts/prepare-native-macos-release-config.mjs`。脚本只解码、校验并生成构建输入，不修改 Apple 账户。它检查 Team、App ID、平台、有效期、Developer ID 类型、容器、CloudKit 与 production APNs 权限。
 
-生成内容位于忽略目录 `apps/desktop/src-tauri/.cloudkit-build/`：
+生成内容位于忽略目录 `apps/desktop-native/.cloudkit-build/`：
 
 - `Entitlements.plist`：正式 App 所需 CloudKit/推送与 hardened runtime 权限。
-- `embedded.provisionprofile`：Tauri 在签名前复制到 App 的 `Contents`。
+- `embedded.provisionprofile`：打包脚本在签名前复制到 App 的 `Contents`。
 - `Info.plist`：原生传输使用的容器 ID。
 
 `AIPASS_CLOUDKIT_CONTAINER` 可覆盖默认容器（CI 对应同名 repository variable），但 profile 必须明确授权该容器。原生代码从 App Info.plist 读取同一个值。Agent/native-host sidecar 保留独立的基础签名，不使用 App 的 CloudKit 权限。

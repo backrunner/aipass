@@ -146,10 +146,12 @@ impl Subscriptions {
         };
         let snapshot = entry.subscription.as_ref();
         let windows = snapshot.map(|s| s.windows.as_slice()).unwrap_or_default();
+        let sections = snapshot.map(|s| s.sections.as_slice()).unwrap_or_default();
         let credits = snapshot
             .and_then(|s| s.credits_remaining.as_ref())
             .filter(|s| !s.trim().is_empty());
         let has_usage = !windows.is_empty() || credits.is_some();
+        let has_sections = !sections.is_empty();
         let failure = if !self.usage_error.is_empty() {
             self.usage_error.as_str()
         } else {
@@ -157,13 +159,22 @@ impl Subscriptions {
                 .and_then(|s| s.error.as_deref())
                 .unwrap_or_default()
         };
+        let is_plugin_entry = entry
+            .provider_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("plugin."));
+        let plugin_issue_key = is_plugin_entry
+            .then(|| model::plugins::plugin_issue(failure))
+            .flatten();
+        let manage_plugin = model::plugins::needs_plugin_management(plugin_issue_key);
         let stale = !failure.is_empty() || snapshot.is_some_and(|s| s.stale);
         let reconnect = display::reconnect(failure);
         let console_only = snapshot.is_some_and(display::console_only);
         let reconnect_provider = entry.provider_id.clone().filter(|id| {
-            display::catalog()
-                .iter()
-                .any(|p| p.id == *id && p.local_authorization)
+            id.starts_with("plugin.")
+                || display::catalog()
+                    .iter()
+                    .any(|p| p.id == *id && p.local_authorization)
         });
         let entry_id = entry.id;
         let t = self.theme;
@@ -229,54 +240,55 @@ impl Subscriptions {
                     )
                 },
             )
-            .when(!failure.is_empty() || stale && has_usage, |el| {
-                el.child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(t.divider)
-                        .bg(t.warning.opacity(if self.dark { 0.14 } else { 0.1 }))
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .child(
-                            svg()
-                                .path("circle-alert")
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .text_color(t.warning),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(self.text(
-                                    if reconnect {
-                                        "subscriptionUsage.reconnectTitle"
-                                    } else if !failure.is_empty() {
-                                        "subscriptionUsage.failedTitle"
-                                    } else {
-                                        "providerDetail.snapshotStale"
-                                    },
-                                )))
-                                .child(self.usage_text(
-                                    self.text(if reconnect {
-                                        "subscriptionUsage.reconnectHint"
-                                    } else if has_usage {
-                                        "subscriptionUsage.cachedHint"
-                                    } else {
-                                        "subscriptionUsage.failedHint"
-                                    }),
-                                    12.,
-                                )),
-                        ),
-                )
-            })
-            .when(!has_usage && failure.is_empty(), |el| {
+            .when(
+                !failure.is_empty() || (stale && (has_usage || has_sections)),
+                |el| {
+                    let hint_key = plugin_issue_key.unwrap_or(if reconnect {
+                        "subscriptionUsage.reconnectHint"
+                    } else if has_usage || has_sections {
+                        "subscriptionUsage.cachedHint"
+                    } else {
+                        "subscriptionUsage.failedHint"
+                    });
+                    el.child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.divider)
+                            .bg(t.warning.opacity(if self.dark { 0.14 } else { 0.1 }))
+                            .flex()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(
+                                svg()
+                                    .path("circle-alert")
+                                    .size(px(16.))
+                                    .flex_shrink_0()
+                                    .text_color(t.warning),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(div().font_weight(FontWeight::MEDIUM).child(self.text(
+                                        if reconnect {
+                                            "subscriptionUsage.reconnectTitle"
+                                        } else if !failure.is_empty() {
+                                            "subscriptionUsage.failedTitle"
+                                        } else {
+                                            "providerDetail.snapshotStale"
+                                        },
+                                    )))
+                                    .child(self.usage_text(self.text(hint_key), 12.)),
+                            ),
+                    )
+                },
+            )
+            .when(!has_usage && !has_sections && failure.is_empty(), |el| {
                 el.child(
                     div()
                         .p(px(12.))
@@ -419,6 +431,7 @@ impl Subscriptions {
                             ))),
                 )
             })
+            .children(self.plugin_sections(sections, cx))
             .children(
                 snapshot
                     .map(|s| {
@@ -455,29 +468,44 @@ impl Subscriptions {
                     .justify_between()
                     .flex_wrap()
                     .gap(px(10.))
-                    .when(reconnect, |el| {
+                    .when(reconnect || manage_plugin, |el| {
                         el.when_some(reconnect_provider, |el, provider| {
                             el.child(
                                 self.usage_button(
                                     "subscription-reauthorize",
-                                    self.text("oauthConnect.reauth"),
-                                    "log-in",
+                                    self.text(if manage_plugin {
+                                        "subscriptionPlugin.title"
+                                    } else {
+                                        "oauthConnect.reauth"
+                                    }),
+                                    if manage_plugin { "puzzle" } else { "log-in" },
                                     false,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.show(
-                                            Some(provider.clone()),
-                                            Some(entry_id),
-                                            window,
-                                            cx,
-                                        )
+                                        if manage_plugin {
+                                            this.reconnect_entry = Some(entry_id);
+                                            this.show_plugins(
+                                                provider.clone(),
+                                                false,
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.show(
+                                                Some(provider.clone()),
+                                                Some(entry_id),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     },
                                 )),
                             )
                         })
                     })
-                    .when(has_usage, |el| {
+                    .when(has_usage || has_sections, |el| {
                         el.when_some(
                             snapshot.and_then(|s| display::date(&s.observed_at, self.chinese)),
                             |el, date| {

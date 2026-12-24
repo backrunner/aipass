@@ -1,9 +1,6 @@
 AIPass
 Copyright 2026 AIPass contributors
 
-The Windows NSIS installer template is adapted from Tauri CLI 2.11.2 (MIT).
-Its license is retained in apps/desktop/src-tauri/windows/LICENSE-TAURI.
-
 This product includes software developed by AIPass contributors under
 the Apache License, Version 2.0.
 
@@ -19,7 +16,7 @@ in crates/aipass-proxy-conversion/third-party/LICENSE-CLIProxyAPI.
 OpenCode model API-family metadata is derived from models.dev (MIT).
 Its license is retained in crates/aipass-agent/src/subscriptions/LICENSE-MODELS-DEV.
 
-The native GPUI preview includes Apache-2.0-licensed GPUI from Zed Industries
+The native GPUI desktop includes Apache-2.0-licensed GPUI from Zed Industries
 and Sonora contributors, and GPUI Base from Longbridge contributors. AIPass's
 rendering/input compatibility modifications, fixed source revisions and retained
 licenses are documented in vendor/README.md and vendor/upstream.json.

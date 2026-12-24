@@ -37,7 +37,7 @@ EVENTS
 while [ ! -f .wake ]; do sleep 0.01; done
 printf '%s\n' '{"type":"control_request","request_id":"background-permission","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"fixture"}}}'
 read -r input
-printf '%s\n' "$input" > next.json
+printf '%s\n' "$input" > next.tmp && mv next.tmp next.json
 read -r permission
 printf '%s\n' "$permission" > permission.json
 cat <<'EVENTS'

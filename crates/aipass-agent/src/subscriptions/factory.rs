@@ -72,23 +72,27 @@ async fn who(c: &Context, auth: &mut Value) -> Result<()> {
         .as_str()
         .or(auth["key"].as_str())
         .ok_or("Factory credential missing")?;
-    let req = || {
-        c.client
-            .get(format!("{}/api/cli/whoami", base(auth)))
-            .bearer_auth(token)
-            .header("X-Factory-Whoami-Extended", "true")
-    };
-    let mut r = req();
+    let mut request = c
+        .client
+        .get(format!("{}/api/cli/whoami", base(auth)))
+        .bearer_auth(token)
+        .header("X-Factory-Whoami-Extended", "true");
     if !s(auth, "activeOrganizationId").is_empty() {
-        r = r.header("X-Factory-Org-Id", s(auth, "activeOrganizationId"));
+        request = request.header("X-Factory-Org-Id", s(auth, "activeOrganizationId"));
     }
-    let (status, mut v) = raw_json(r).await?;
-    if status == 403 {
-        v = json_request(req()).await?;
-    } else if status != 200 {
+    let (status, v) = raw_json(request).await?;
+    if status != 200 {
         return Err(format!("Factory account lookup returned HTTP {status}"));
     }
-    if auth["type"] != "api" && !s(&v, "orgId").is_empty() {
+    apply_identity(auth, &v)
+}
+
+fn apply_identity(auth: &mut Value, v: &Value) -> Result<()> {
+    if auth["type"] != "api" && !s(v, "orgId").is_empty() {
+        let bound = s(auth, "activeOrganizationId");
+        if !bound.is_empty() && bound != s(v, "orgId") {
+            return Err("Factory organization changed; reconnect the account".into());
+        }
         auth["activeOrganizationId"] = v["orgId"].clone();
     }
     auth["region"] = v["region"].clone();
@@ -116,53 +120,53 @@ pub(super) async fn login(c: &mut Context, _: usize) -> Result<Value> {
         false,
     )
     .await?;
-    let deadline = now() + dc["expires_in"].as_u64().unwrap_or(300).max(300) * 1000 + 30000;
-    let mut interval = dc["interval"].as_u64().unwrap_or(5).max(1);
-    while now() < deadline {
-        tokio::time::sleep(Duration::from_secs(interval)).await;
-        let (status, t) = raw_json(c.client.post(format!("{WORKOS}/authenticate")).form(&[
-            ("client_id", CLIENT),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", s(&dc, "device_code")),
-        ]))
-        .await?;
-        match s(&t, "error") {
-            "authorization_pending" => continue,
-            "slow_down" => {
-                interval += 1;
-                continue;
-            }
-            "" if status == 200 => {}
-            _ => return Err("Factory device sign-in refused or expired".into()),
-        }
-        let access = s(&t, "access_token");
-        if access.is_empty() {
-            return Err("Factory gave no access token".into());
-        }
-        let cl = claims(access);
-        let mut a = json!({"type":"oauth","access":access,"refresh":t["refresh_token"],"expires":expires(access),"accountId":cl["email"].as_str().or(cl["sub"].as_str()).unwrap_or(""),"orgId":cl["org_id"]});
-        if s(&cl, "org_id").is_empty() && !s(&a, "refresh").is_empty() {
-            let orgs = json_request(
-                c.client
-                    .get(format!("{API}/api/cli/org"))
-                    .bearer_auth(access),
-            )
-            .await?;
-            if let Some(org) = orgs["workosOrgIds"][0].as_str() {
-                a = renew(c, &a, org).await.map_err(|e| e.message)?;
-            }
-        }
-        let _ = who(c, &mut a).await;
-        return Ok(a);
+    let t = device::poll(
+        c,
+        &format!("{WORKOS}/authenticate"),
+        device::Fields(vec![
+            ("client_id".into(), CLIENT.into()),
+            ("grant_type".into(), device::GRANT.into()),
+            ("device_code".into(), s(&dc, "device_code").into()),
+        ]),
+        dc["expires_in"].as_u64().unwrap_or(300),
+        dc["interval"].as_u64().unwrap_or(5).saturating_mul(1000),
+    )
+    .await?;
+    let access = s(&t, "access_token");
+    if access.is_empty() {
+        return Err("Factory gave no access token".into());
     }
-    Err("Factory sign-in timed out".into())
+    let cl = claims(access);
+    let mut a = json!({"type":"oauth","access":access,"refresh":t["refresh_token"],"expires":expires(access),"accountId":cl["email"].as_str().or(cl["sub"].as_str()).unwrap_or(""),"orgId":cl["org_id"]});
+    if s(&cl, "org_id").is_empty() && !s(&a, "refresh").is_empty() {
+        let orgs = json_request(
+            c.client
+                .get(format!("{API}/api/cli/org"))
+                .bearer_auth(access),
+        )
+        .await?;
+        if let Some(org) = login_org(&orgs)? {
+            a = renew(c, &a, org).await.map_err(|e| e.message)?;
+            a["orgId"] = json!(org);
+        }
+    }
+    who(c, &mut a).await?;
+    Ok(a)
 }
+fn login_org(orgs: &Value) -> Result<Option<&str>> {
+    match orgs["workosOrgIds"].as_array().map(Vec::as_slice) {
+        Some([org]) => org.as_str().filter(|id| !id.is_empty()).map(Some).ok_or_else(|| "Invalid Factory organization".into()),
+        Some([_, _, ..]) => Err("Factory returned several organizations; connect an API key for the intended organization".into()),
+        _ => Ok(None),
+    }
+}
+
 pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     let mut next = c.auth.clone();
     let expiry = next["expires"].as_u64().unwrap_or(0);
     if next["type"] != "api" && !s(&next, "refresh").is_empty() && expiry <= now() + 120000 {
         let _refresh = c.refresh_guard()?;
-        match renew(c, &next, "").await {
+        match renew(c, &next, s(&next, "orgId")).await {
             Ok(rotated) => {
                 next = rotated;
                 // Persistence failure must never be treated as a retryable
@@ -174,7 +178,10 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
         }
     }
     if now().saturating_sub(next["whoAt"].as_u64().unwrap_or(0)) > 600000 {
-        let _ = who(c, &mut next).await;
+        let identity = who(c, &mut next).await;
+        if next["type"] != "api" {
+            identity?;
+        }
     }
     if next != c.auth {
         c.save(next).await?;
@@ -182,24 +189,15 @@ pub(super) async fn fresh(c: &mut Context) -> Result<()> {
     Ok(())
 }
 pub(super) async fn usage(c: &mut Context) -> Result<Value> {
-    let mut value = None;
-    for attempt in 0..2 {
-        let (status, v) = raw_json(signed(
-            c,
-            c.client
-                .get(format!("{}/api/billing/limits", base(&c.auth))),
-        )?)
-        .await?;
-        if attempt == 0 && status == 403 && mend_org(c, &v.to_string()).await? {
-            continue;
-        }
-        if status != 200 {
-            return Err(format!("Factory usage returned HTTP {status}"));
-        }
-        value = Some(v);
-        break;
+    let (status, v) = raw_json(signed(
+        c,
+        c.client
+            .get(format!("{}/api/billing/limits", base(&c.auth))),
+    )?)
+    .await?;
+    if status != 200 {
+        return Err(format!("Factory usage returned HTTP {status}"));
     }
-    let v = value.ok_or("Factory usage unavailable")?;
     parse_usage(&v, &c.models)
 }
 fn parse_usage(v: &Value, models: &Value) -> Result<Value> {
@@ -260,73 +258,8 @@ pub(super) fn normalize_models(models: &mut Value) {
 pub(super) async fn generate(c: &mut Context, model: &Value, mut body: Value) -> Result<()> {
     let wire = s(model, "wire");
     aipass_proxy_conversion::providers::factory_request(wire, &mut body)?;
-    for attempt in 0..2 {
-        let response = send(generation(c, wire, &body)?).await?;
-        if attempt == 0 && response.status() == 403 && c.auth["type"] != "api" {
-            let content_type = response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json")
-                .to_owned();
-            let data = read_bytes(response, LIMIT).await?;
-            if mend_org(c, &String::from_utf8_lossy(&data)).await? {
-                continue;
-            }
-            c.headers(403, json!([["content-type", content_type]]))
-                .await?;
-            c.data(&data).await?;
-            return c.emit(json!({"type":"end"})).await;
-        }
-        return c.pipe(response).await;
-    }
-    Err("Factory organization repair failed".into())
-}
-async fn mend_org(c: &mut Context, message: &str) -> Result<bool> {
-    if c.auth["type"] == "api" {
-        return Ok(false);
-    }
-    let refused = message
-        .to_lowercase()
-        .contains("active organization is not accessible");
-    let mut next = c.auth.clone();
-    let old = s(&next, "activeOrganizationId").to_owned();
-    if !old.is_empty() {
-        if !refused {
-            return Ok(false);
-        }
-        next["activeOrganizationId"] = json!("");
-        let _ = who(c, &mut next).await;
-        if s(&next, "activeOrganizationId") == old {
-            next["activeOrganizationId"] = json!("");
-        }
-        c.save(next).await?;
-        return Ok(true);
-    }
-    if !refused {
-        if who(c, &mut next).await.is_ok() && !s(&next, "activeOrganizationId").is_empty() {
-            c.save(next).await?;
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    if s(&next, "refresh").is_empty() {
-        return Ok(false);
-    }
-    let orgs = json_request(
-        c.client
-            .get(format!("{}/api/cli/org", base(&next)))
-            .bearer_auth(c.token()?),
-    )
-    .await?;
-    let Some(org) = orgs["workosOrgIds"][0].as_str() else {
-        return Ok(false);
-    };
-    let _refresh = c.refresh_guard()?;
-    next = renew(c, &next, org).await.map_err(|e| e.message)?;
-    next["orgId"] = json!(org);
-    c.save(next).await?;
-    Ok(true)
+    let response = send(generation(c, wire, &body)?).await?;
+    c.pipe(response).await
 }
 fn generation(c: &Context, wire: &str, body: &Value) -> Result<RequestBuilder> {
     let prem = s(&c.auth, "premBaseHost");
@@ -374,6 +307,22 @@ fn generation(c: &Context, wire: &str, body: &Value) -> Result<RequestBuilder> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_organization_and_host_survive_a_conflicting_identity_reply() {
+        let mut auth = json!({"type":"oauth","activeOrganizationId":"bound","region":"eu","premBaseHost":"bound.example.test"});
+        let before = auth.clone();
+        assert!(apply_identity(
+            &mut auth,
+            &json!({"orgId":"other","region":"us","premBaseHostV2":"other.example.test"})
+        )
+        .is_err());
+        assert_eq!(auth, before);
+        assert!(login_org(&json!({"workosOrgIds":["one","two"]})).is_err());
+        assert_eq!(
+            login_org(&json!({"workosOrgIds":["one"]})).unwrap(),
+            Some("one")
+        );
+    }
     #[test]
     fn extra_balance_survives_the_snapshot_boundary_including_explicit_zero() {
         for (cents, expected) in [(250, "$2.50"), (0, "$0.00")] {

@@ -104,10 +104,14 @@ impl Handle {
         self.command(tray::Command::Refresh);
     }
     pub fn quit(&self) -> Result<()> {
-        self.gate.retire_with(|| {
+        self.gate.retire_registration_with(|| {
             #[cfg(target_os = "macos")]
             if self.supervise {
-                aipass_agent::suspend_tray_autostart(&self.client().config.vault_dir)?;
+                let desktop = std::env::current_exe()?;
+                aipass_agent::autostart::suspend_owned_tray(
+                    &desktop,
+                    &self.client().config.vault_dir,
+                )?;
             }
             aipass_desktop_platform::clipboard::clear_now().map_err(anyhow::Error::msg)?;
             Ok(())
@@ -117,7 +121,7 @@ impl Handle {
         Ok(())
     }
     pub fn repair(&self) -> Result<()> {
-        let _guard = self.gate.enter()?;
+        let registering = self.gate.register()?;
         anyhow::ensure!(
             self.supervise,
             "Autostart requires an installed desktop build"
@@ -133,6 +137,8 @@ impl Handle {
         )?;
         #[cfg(not(target_os = "macos"))]
         aipass_agent::install_tray_autostart(&std::env::current_exe()?, vault)?;
+        drop(registering);
+        let _guard = self.gate.enter()?;
         self.services.ensure_ready()
     }
     pub fn start_services(&self, jobs: mpsc::Receiver<tray::Command>) {
@@ -142,8 +148,8 @@ impl Handle {
         let handle = self.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
-                let _guard = handle.gate.enter()?;
                 if handle.supervise {
+                    let _registering = handle.gate.register()?;
                     let vault = &handle.client().config.vault_dir;
                     #[cfg(target_os = "macos")]
                     {
@@ -160,6 +166,7 @@ impl Handle {
                     #[cfg(not(target_os = "macos"))]
                     aipass_agent::install_tray_autostart(&std::env::current_exe()?, vault)?;
                 }
+                let _guard = handle.gate.enter()?;
                 handle.services.ensure_ready()?;
                 if handle.supervise {
                     let executable = std::env::current_exe()?;

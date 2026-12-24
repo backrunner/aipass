@@ -85,7 +85,11 @@ pub(super) async fn login(c: &mut Context, _method: usize) -> Result<Value> {
             &format!("{}/oauth2/token", site.account),
             device::Fields(fields),
             lifetime,
-            if by_user { interval } else { interval * 1000 },
+            if by_user {
+                interval
+            } else {
+                interval.saturating_mul(1000)
+            },
         )
         .await?,
     );

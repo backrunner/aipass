@@ -27,6 +27,8 @@ Newest entries last within each section.
 - **Watch points**: `vault_sync/storage/cache_retention.rs`, checkpoint/outbox compaction and locked sync; `keeps_other_targets_checkpoints_parents_and_unsent_uploads` and `unreadable_checkpoint_aborts_before_removing_any_body`.
 
 ### Agent integration fixtures inherited the host cloud directory
+- Run the native-host fixture Agent in a child process with a disposable home and an explicit fixture keychain. The unlock audit runs in the Agent dependency's production configuration and can otherwise block on the user's login keychain.
+- Give the subscription example harness and its Agent the same disposable home. The proxy resolves the grant recorded by the Agent under the local application-data directory.
 - **Symptom**: native-host tests on macOS stalled in initial sync while reading the host's iCloud files.
 - **Root cause**: `crates/aipass-native-host/src/lib.rs` `RunningAgent::start` created a vault at the temporary root and omitted sync settings; sibling agent settings were shared and macOS selected its real iCloud default.
 - **Fix**: place each fixture vault under its own temporary root and persist a local sync folder before starting the agent.
@@ -138,6 +140,14 @@ Newest entries last within each section.
 - **Fix**: prepare the next header, encrypted records, revocation and audit in memory; commit them through the existing authenticated snapshot journal with rollback and unlock replay.
 - **Guardrail**: never replace epoch-encrypted records before journaling the matching wrapped key. Test preparation failures, partial IO, manifest failure, interrupted unlock replay and retry after a failed password change (`sync_snapshot::tests`).
 - **Watch points**: explicit rotation, password changes, recovery, device revocation, snapshot apply/recovery and read gating.
+
+### WebDAV listings can hide existing encrypted snapshots
+
+- **Symptom** — An encoded collection appeared empty. A failed property group replaced the successful ETag.
+- **Root cause** — `crates/aipass-sync/src/webdav.rs` compared encoded base URLs to decoded hrefs and read property events without their HTTP status.
+- **Fix** — Decode the collection and href once, parse the multistatus and use successful property groups.
+- **Guardrail** — Exercise a real PROPFIND for a percent sign and non-ASCII directory, an escaped ETag, a 404 property group, an HTML response and truncated XML.
+- **Watch points** — Snapshot discovery, conditional updates and empty-directory handling. [Regression](../../../../crates/aipass-sync/src/webdav/tests.rs)
 
 ## Tool configuration writes (aipass-agent / config-writers)
 
@@ -307,8 +317,16 @@ Newest entries last within each section.
 - **Symptom**: extension provider editing could patch only the first key, change its format on a site-only save, and omit endpoint/model overrides supported by desktop.
 - **Root cause**: `popup/Popup.svelte::draftFromEntry` hydrated first-key fields and native `ProviderUpdate` always patched that key; summary types and worker routing exposed no full per-key mutation.
 - **Fix**: edit/add/remove by credential ID through existing Agent requests, mark site-only updates explicitly, preserve empty key arrays and share `CredentialBillingFields` with desktop. Refresh caches only from Rust's masked summary; invalidate stale entries when a successful mutation cannot return its summary.
-- **Guardrail**: verify mixed-key edit/clear/rotation, provider-only saves, last-key deletion and lock rejection in native-host, worker and popup regressions. Never construct cached summaries from plaintext mutation requests. Keep credential sections from flex-shrinking inside popup scroll containers.
+- **Guardrail**: verify mixed-key edit/clear/rotation, provider-only saves, last-key deletion and lock rejection in native-host, worker and popup regressions. Never construct cached summaries from plaintext mutation requests. Keep credential sections from flex-shrinking inside popup scroll containers. In the unpacked extension, fill a secondary key with a distinct mask and endpoint, check its actual destination fields, and retry after clipboard denial.
 - **Watch points**: `CredentialList.svelte`, `Popup.svelte`, `native-client.ts`, `service-worker.ts`, native-host protocol/request adapters, and desktop `ProviderDetailPane`.
+
+### A file transaction can stop while an external login is writing
+
+- **Symptom** — The first configuration file kept a partial switch when a later resource changed. Recovery could also claim a later file whose contents happened to equal the intended write.
+- **Root cause** — `crates/aipass-config-writers/src/transaction.rs` applied and rolled back the entire plan without tracking which writes it reached.
+- **Fix** — Journal each attempted prefix under encryption, verify the preimage at each write and restore each owned postimage. Publish reference metadata once all file writes are complete. Apply and restore share the Agent commit path.
+- **Guardrail** — Interrupt the writer, change an untouched file to its planned value and reload the journal. Assert that rollback preserves it. Test a writer that installs its bytes before returning an error.
+- **Watch points** — Config files, Keychain-backed native logins, vault references and tool backup restoration. [Transaction tests](../../../../crates/aipass-config-writers/src/transaction.rs)
 
 ## Proxy credential snapshot (proxy_service / handlers)
 
@@ -542,12 +560,12 @@ Newest entries last within each section.
 - **Guardrail**: add new persistent user state to both backup and restore through the shared list. Test export/import/decrypt round trips and explicitly assert whether each local file enters sync snapshots.
 - **Watch points**: vault `BACKUP_ROOT_FILES`, `sync_path_allowed`, agent pricing state and server configuration.
 
-### Tray quit must finish startup before unloading supervision
-- **Symptom**: quitting from the tray could launch another desktop once.
-- **Root cause**: `src-tauri/src/tray_lifecycle.rs` stopped supervision outside the runtime lifecycle guard while startup/repair could register it again; the stop helper also sent Quit to the caller's own singleton.
-- **Fix**: drain startup under the lifecycle write lock, mark the runtime terminal, suspend and verify the supervisor without killing its child, then exit once. A failed unload keeps the application alive and allows retry.
-- **Guardrail**: reject startup, watchdog repairs and updates after terminal quit. Exercise both the concurrency regression in `runtime_lifecycle.rs` and supervisor-unload/child-exit/no-relaunch in `autostart/imp/tests.rs`.
-- **Watch points**: desktop startup, tray repair, updates, singleton exit and macOS LaunchAgent suspension.
+### Tray quit must drain registration and retire matching legacy supervisors
+- **Symptom**: Quit waited on a background sync, then a second supervisor reopened the app and macOS reported another background item change.
+- **Root cause**: `autostart.rs:151,351` left pre-rename `dev.aipass.desktop.tray.*` jobs loaded and rewrote both files whenever the current service was unloaded. `startup.rs:10` held the quit guard through Agent readiness. The shell deferred TERM during foreground sleeps. AppKit termination could bypass the tray action.
+- **Fix**: verify legacy ownership, suspend the tray without killing its child, interrupt supervisor waits and reuse unchanged files. Drain only registration for quit and both registration and readiness for updates. Share shutdown with native termination and keep failed quit retryable.
+- **Guardrail**: run the blocked-probe, registration and update regressions in `runtime_lifecycle.rs`. In `autostart/imp/tests.rs`, verify legacy child survival, no relaunch after quit, isolation from other installations and unchanged file identities on reactivation.
+- **Watch points**: startup, failed-update recovery, tray repair, AppKit exit, singleton replacement and both macOS service labels.
 
 ### Display and edit must share API observations and field positions
 - **Symptom**: editing replaced the header/body layout and exposed API-derived quota as editable inputs; saving could send an obsolete quota draft.
@@ -622,6 +640,14 @@ Newest entries last within each section.
 - **Fix**: serialize bundle installation against startup and autostart repair with `runtime_lifecycle::RUNTIME`. Wait for in-flight startup, reject new readiness/repair attempts without blocking the native event loop, and release the update guard before failure recovery.
 - **Guardrail**: hold the runtime update guard from agent shutdown through bundle replacement and process restart. Test queued startup, watchdog rejection and failed-update recovery in `update_waits_for_existing_startup_and_rejects_watchdog_restarts`; keep ordinary background polling active in the artifact install scenarios so this race remains observable.
 - **Watch points**: desktop startup warmup, all desktop/tray readiness calls, login-agent repair and both update-install entry points.
+
+### CLI prerelease channel selection spans release pages
+
+- **Symptom** — A published beta or nightly beyond the first 100 releases could be missed.
+- **Root cause** — `crates/aipass-agent/src/updates/release.rs` selected only from the first page.
+- **Fix** — Read numbered pages on the configured release endpoint while GitHub supplies a next relation, rank versions across pages and share one deadline.
+- **Guardrail** — Serve a nightly and two betas on three pages, then assert numeric prerelease ordering and no downgrade.
+- **Watch points** — Official latest endpoint, channel filters, asset origin and digest. [Update regression](../../../../crates/aipass-agent/src/updates/release.rs)
 
 ## Tray vs UI vs agent validation
 
@@ -769,8 +795,15 @@ Newest entries last within each section.
 - **Symptom**: OAuth accounts stayed over the lock screen, settings errors appeared behind the drawer, a failed close hid unsaved settings, and save retries left an empty editor or duplicated providers.
 - **Root cause**: `App.svelte:1098` omitted OAuth from lock cleanup; settings closed before awaiting persistence; provider saves inferred success from a shared stale error and had no operation-level exclusion.
 - **Fix**: gate OAuth on the unlocked workspace; keep settings open until save succeeds with feedback inside the drawer; return explicit provider save results and guard in-flight writes. Preserve drafts from late settings reloads.
-- **Guardrail**: unmount every sensitive dialog on lock. Keep failed mutations visible with their draft, close on explicit success, and distinguish committed writes from refresh failures. Test actual App-to-dialog paths, including late list responses, close-save failure and repeated submits at 960×640.
+- **Guardrail**: unmount every sensitive dialog on lock. Keep failed mutations visible with their draft, close on explicit success, and distinguish committed writes from refresh failures. Test actual App-to-dialog paths, including late list responses, close-save failure and repeated submits at 960×640. On popup lock or disconnect, clear local editors and menus, invalidate outstanding refreshes, and preserve worker-owned pending saves. Exercise relock and a delayed batch submission in `scripts/ui-e2e/extension.spec.mjs`.
 - **Watch points**: `App.operations.test.ts`, `IntegrationCard.test.ts`, inline/provider-modal saves, settings close/Escape/outside events, OAuth account loading and login cancellation.
+
+### Closing the sign-in dialog after success cancelled the completed ticket
+- **Symptom**: successful Claude and community sign-ins sent a cancellation command when their dialogs closed.
+- **Root cause**: the teardown callbacks read the last rendered pending login at `ClaudeConnectPane.svelte:28` and `CommunityConnectDialog.svelte:58`. The parent closed the dialog in the same update as the terminal poll response.
+- **Fix**: track the ticket that still requires cancellation separately from the displayed login. Release it before notifying the parent of authorization.
+- **Guardrail**: exercise completed and cancelled tickets through the desktop entry point, asserting both the final selection and exact cancellation behavior.
+- **Watch points**: pending sign-in cleanup, completion callbacks and component teardown for both CLI and community sign-in.
 
 ## Shared language settings
 
@@ -839,6 +872,20 @@ Newest entries last within each section.
 - **Guardrail**: report operation errors through `reportError`; never pass app-wide errors to an entity detail page. Test unrelated errors during editing, repeated identical failures, auto-dismiss and closing a failed settings surface in `App.operations.test.ts`. Preserve drafts on failure and clear workspace toasts on lock.
 - **Watch points**: App operation handlers, provider inline/modal saves, settings feedback, integration/usage dialogs, and `ErrorToast.svelte` at 960×640.
 
+### Delayed quota probes followed the selection to another provider
+- **Symptom**: probing A, closing the dialog and selecting B enabled applying A's observed quota to B.
+- **Root cause**: `App.svelte:2599` published the result after selection changed and `ProviderUsageProbeDialog.svelte:98` retained a second unscoped preview.
+- **Fix**: invalidate in-flight probe generations on selection changes and lock. Render and apply the same current result.
+- **Guardrail**: delay A's response while switching to B. Verify that B can only apply its own probe in `desktop-providers.spec.mjs`.
+- **Watch points**: endpoint and quota probes, the detail summary, dialog preview and apply, and vault lock.
+
+### Retrying a credential assignment created a second pricing group
+- **Symptom**: a rule save succeeded, binding its credential failed, and retry created an additional group with the same name.
+- **Root cause**: `PricingGroupDialog.svelte:202` allocated a fresh ID per submission. `App.svelte:2015` repeated both writes after partial success.
+- **Fix**: keep the draft ID and the last committed rules and scope in the dialog. Retry only the remaining assignment when those values match.
+- **Guardrail**: fail the first assignment after a successful version write. Require one rule write and two assignments targeting the same group in `desktop-runtime.spec.mjs`.
+- **Watch points**: new group creation, version updates and historical price scope.
+
 ## Desktop settings layout
 
 ### Automatic saves must retain the newest draft and finish before closing
@@ -894,6 +941,13 @@ Newest entries last within each section.
 - **Watch points**: `.gitattributes`, panel stamp inputs, Agent build inputs, `scripts/repo-health.mjs`, and Windows CLI release builds.
 
 ## LAN control panel
+
+### Closing overlays must release input under the Agent's actual CSP
+- **Symptom**: Closing logs or configuration previews left the whole panel unclickable in Chromium. WebKit also lost keyboard focus after clicking the log trigger and dismissing the dialog.
+- **Root cause**: Bits UI restored the body's pre-dialog style with `setAttribute("style", ...)`. The Agent's `style-src 'self'` rejected the write, leaving the computed pointer lock active. WebKit pointer clicks do not always focus the opening button.
+- **Fix**: Patch the pinned Bits UI scroll-lock cleanup to restore via CSSOM. Return focus to the connected log trigger explicitly.
+- **Guardrail**: Run `scripts/ui-e2e/panel.spec.mjs` through the isolated Rust listener with its production headers. Close and reopen the dialog, verify original body style, scrolling and clickability, and check keyboard focus in both browser engines.
+- **Watch points**: Bits UI upgrades, upstream body-scroll-lock, panel overlay triggers, embedded bundle source stamp.
 
 ### Credential navigation must share desktop categories and scope selection
 - **Symptom**: The panel flattened providers under one Credentials entry, ignored desktop favorites/recent/provider kinds, and kept details selected outside the active category.
@@ -1308,6 +1362,7 @@ Newest entries last within each section.
 - **Watch points**: `updates::install_verified_update`, Linux `readonly-cached` artifact scenario, macOS manual/cached restart gates.
 
 ### Linux packaging dependencies must be explicit on every architecture
+- Cargo 1.100 added a directory level to `OUT_DIR` and moved test executables out of `debug/deps`. Check a clean release bundle with the CI toolchain after changing `tauri-build`, and discover test executables from Cargo's JSON artifact messages.
 - **Symptom**: aarch64 nightly AppImage packaging failed because `/usr/bin/xdg-mime` was missing while x86_64 CI passed.
 - **Root cause**: desktop jobs relied on `xdg-utils` preinstalled on the x86_64 runner; the ARM64 image did not include it.
 - **Fix**: install `xdg-utils` explicitly in CI and release desktop jobs and check `xdg-mime` before building.
@@ -1362,6 +1417,42 @@ Newest entries last within each section.
 - **Fix**: Normalize completed group history before both ownership checks and transport dispatch. Preserve active calls and opaque server references. Emit text/input deltas and compare the exact portable assistant text/tool shape across protocols.
 - **Guardrail**: Run the actual proxy and Claude ACP bridge with synthetic processes through Messages/Chat/Responses, streaming and buffered, across Claude/OpenAI/Gemini and back. Assert tool context survives, unavailable owners cannot reroute approvals, Gemini signatures are restored only during their bound round, and edited text/arguments still fail continuation checks. Do not test with installed CLIs or developer credentials.
 - **Watch points**: `model_routes/history`, `forward` replayable bodies, `claude_bridge/{stream,handoff}`, `stream/chat_messages` and `claude_bridge/tests/routing`.
+
+### Failed metadata reads can look like successful writes
+
+A WebDAV property group can report an authorization or server error inside a successful HTTP 207. Propagate that error before a missing ETag can become an unconditional write. An optional property's 404 can coexist with a valid ETag. [WebDAV regression](../../../../crates/aipass-sync/src/webdav/tests.rs)
+
+A native login can change after preflight, even when the transaction only writes its companion configuration. Verify the resulting resources before recording vault metadata and restore only attempted changes on failure. [Transaction regression](../../../../crates/aipass-config-writers/src/transaction.rs)
+
+### Confirming a stale browser preview consumed its successor
+
+- **Symptom** — A second control-panel tab could lose its valid tool preview after the first submitted an outdated confirmation.
+- **Root cause** — `crates/aipass-agent/src/control_panel/sessions.rs` removed the current preview before comparing its ID.
+- **Fix** — Consume only a matching ID and expire a matching old preview.
+- **Guardrail** — Confirm an obsolete ID, apply the newer preview, verify the real configuration and reject a repeated confirmation.
+- **Watch points** — Authenticated session, target selection and one-time write confirmation. [Control panel HTTP tests](../../../../crates/aipass-agent/src/control_panel/tests.rs)
+
+### A saved group appears before its editor has finished closing
+
+- **Symptom** — The browser test saw the saved route in the list, double-clicked it and timed out waiting for the edit form.
+- **Root cause** — The Playwright trace showed pointer interception by the closing dialog during the double-click. The save response, the new row and overlay removal have separate completion points.
+- **Fix** — Wait until the previous dialog has left the DOM, including hidden roles, then double-click the saved row.
+- **Guardrail** — Exercise the create, rename, reload and delete path in both browser engines. Preserve real pointer events and verify server readback.
+- **Watch points** — Shared route group editor, modal close animation and list selection. [Browser regression](../../../../scripts/ui-e2e/panel.spec.mjs)
+
+### Native continuations share one credential identity across their lifecycle
+
+- **Symptom** — A route refresh canceled an unchanged Cursor run. Devin/Gemini could lose a late signature after a parallel tool turn.
+- **Root cause** — `subscriptions/cursor/pool.rs` compared a route digest to a combined login digest. `aipass-proxy-conversion/src/providers/devin.rs` emitted tool calls independently of their signature.
+- **Fix** — Use one binding constructor for admission and resume. Record a completed signed Devin turn under its issuing account, login, session and model, then restore native IDs before submission.
+- **Guardrail** — Return reversed parallel tool results through all three client protocols. Require zero upstream submissions after altered arguments. Test changed logins, sessions, transport and late completion after revocation.
+- **Watch points** — Route refresh, vault lock, buffered conversion and Connect trailers. [Regression guide](../../../../docs/functional-regression-tests.md)
+
+### Subscription denial and cooldown can disappear between transports
+
+The retry loop used route target IDs for cooldowns and treated a vendor denial as a candidate failure. An alias of the same credential could submit again. A converter could also turn an explicit refusal into an ordinary stop. Bind issuer waits to the configured provider entry and secret. Recheck quota before every generation. End processing on explicit policy or permission denials and keep an uncertain submitted generation on its original upstream.
+
+Use two loopback upstreams to count submissions for HTTP, SSE, Images and WebSocket failures. Remove and re-add the route, clear statistics and reopen the local SQLite database during a long cooldown. Verify another credential remains eligible. Refresh a spare account's quota while the first attempt is in flight. Exercise all buffered and streamed protocol directions. A context percentage measures occupancy and cannot supply a missing input token count. [Review and fixtures](../../../../docs/subscription-provider-review-2026-12-02.md)
 
 ## Tool integration
 
@@ -1454,7 +1545,7 @@ Newest entries last within each section.
 - **Root cause**: NSIS pre-uninstall originally only stopped processes/login entries, while manual replacement can invoke an old uninstaller without the updater's `/UPDATE`. Vault-encrypted history alone cannot support locked-vault uninstall and its latest backup can already be another proxy.
 - **Fix**: device-protected, installation-owned reversal receipts in `proxy_recovery`; protocol 21 replaces older resident writers. Preserve interrupted chains and compact only verified completed writes, preflight all resources, resume encrypted recovery, preserve unrelated fields and validate current native archives. Pass `/AIPASS_REPLACE` from the pinned NSIS template. macOS uses an explicit packaged uninstaller; file disappearance is not intent.
 - **Guardrail**: exercise repeated route writes, partial failure and interrupted restoration, user conflicts, native renewal/account changes, locked recovery, manual upgrade/downgrade, reinstall and failed replacement. Keep verified default-vault registrations for uninstall retries. Preserve encrypted retired history for ordinary rollback and decrypt the full backup group before writes. Retire only replaced proxy fields; clean dormant entries using recorded route markers while preserving direct selections, including an unchanged model. Keep legacy blockers when shared files still contain known proxy entries. Normalize line endings before vendor-template checks. Reject unknown legacy baselines and inaccessible device keys. Never restore account archives/Vault references or treat arbitrary localhost settings as owned. Run fixtures with temporary HOME/vendor directories and an explicit disposable keychain; do not use the developer's login Keychain or Agent configuration.
-- **Watch points**: native `tool_switch/apply.rs` and pending-transaction recovery, generic tool handlers/rollback, proxy receipt history/markers and platform key storage, NSIS template/hooks, macOS uninstaller and both packaged-runtime scripts. Apply the same recovery file lock to startup transaction replay. Stop owned services and reject every surviving Agent on the affected vault IPC, including another executable, before capturing native originals. Never share a `target` directory with a different source worktree when validating artifacts or Clippy metadata.
+- **Watch points**: native `tool_switch/apply.rs` and pending-transaction recovery, generic tool handlers/rollback, proxy receipt history/markers and platform key storage, NSIS template/hooks, macOS uninstaller and both packaged-runtime scripts. Apply the same recovery file lock to startup transaction replay. Explicitly unlock the recovery file at the end of each operation. A concurrent fork can retain its open file description after the owner closes it. Exercise immediate reacquisition with a duplicated descriptor still open, and check that a second live owner still excludes a third. Stop owned services and reject every surviving Agent on the affected vault IPC, including another executable, before capturing native originals. Never share a `target` directory with a different source worktree when validating artifacts or Clippy metadata.
 
 ### Bare TCP acceptance is not evidence of a replayed generation
 - **Symptom**: the WebSocket disconnect regression intermittently reported a fallback after output had already arrived.
@@ -1819,3 +1910,33 @@ Newest entries last within each section.
   retire the shared request gate before shutting down the fixture Agent.
 - Publish success only after cleanup, retain cleanup errors in the result, and
   keep the no-restart assertion for failed update scenarios.
+
+### macOS menu validation and repeated tray status updates
+- **Symptom**: Opening the right-click tray menu enabled actions the latest Agent status had disabled. Refreshing the locked panel during unlock also enabled a second submission.
+- **Root cause**: AppKit menu validation replaced explicit item enablement, and `TrayViewModel.apply(status:)` cleared the pending unlock for every snapshot.
+- **Fix**: Use snapshot-owned enablement on the main menu and both submenus. Keep unlock pending until the Rust result arrives and clear the password draft on dismissal or external unlock.
+- **Guardrail**: Exercise the built menu after `NSMenu.update()` and refresh the locked SwiftUI panel before delivering the unlock result. See `TrayInteractionTests.swift`.
+- **Watch points**: Left-click panel, right-click submenus, desktop lock events and the Rust unlock result callback.
+
+### Vault authentication must progress without animation frames
+- **Symptom**: Submitting the unlock form in an occluded macOS WebView disabled its controls indefinitely. The Agent received no unlock request.
+- **Root cause**: The frontend waited for two animation frames before invoking its asynchronous Tauri command. WebKit can suspend painting for a covered window or locked screen.
+- **Fix**: Flush the pending form state with Svelte's `tick()` and send the authentication task to Rust immediately.
+- **Guardrail**: Suspend animation callbacks after entering a synthetic password, submit by keyboard, and verify the Agent command, error message, and enabled retry field.
+- **Watch points**: Create, unlock, recover, and reset paths in desktop `App.svelte`.
+
+### Plugin sign-in forms and provider replacement
+
+- A plugin can be disabled or replaced between catalog display and submission. Match the requested provider ID again when loading its form and check its displayed digest in the Agent before starting the subprocess. Keep unavailable accounts bound to their original provider during recovery.
+- The OAuth picker regressions and the Agent plugin process test cover missing providers, stale form revisions and reconnecting a different account.
+- For a plugin dialog, give initial focus to one owner. Suppress the dialog library’s deferred autofocus when the loaded form chooses its first field, and preserve a field the user has already focused. The long-form WebKit test checks the active field and submit action.
+
+
+### Subscription plugin installation verification
+
+- A valid release checksum and executable header could grant a program that never spoke the subscription protocol. Both local and GitHub enable paths in `provider_plugins/mod.rs` used to persist after passive inspection.
+- Before saving a grant, verify the reviewed bytes in the selected runtime with a nonce-bound handshake and clean shutdown. Keep credentials and the HTTP broker out of this session. Serialize the final digest check and grant with vault lock and disable.
+- Exercise passive preview, package cleanup after rejection, and revocation between verification and grant persistence.
+- Bubblewrap applies the worker's seccomp filter to its PID 1 supervisor too. Preserve `wait4` so the supervisor can reap the worker and forward its exit status. Run `plugin_sandbox` on Linux to check both clean exit and denial of child processes, host files and network access.
+- Windows needs a registered AppContainer profile to launch the worker. Create a unique profile, use its SID for staged-file access and the capability-free LPAC, and release it after the job exits.
+- Supply an explicit Unicode environment block with system and staging paths when launching the LPAC. Test a clean broker with a synthetic environment marker. Verify that the guest cannot inherit the marker or connect, including when Windows denies Winsock initialization.

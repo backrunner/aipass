@@ -101,6 +101,8 @@ pub(crate) enum HandshakeError {
     UnsupportedCandidate(StatusCode),
     Transport(StatusCode),
     Rejected(StatusCode),
+    Denied(StatusCode),
+    RateLimited(Option<Duration>),
 }
 impl HandshakeError {
     pub fn from_status(status: StatusCode) -> Self {
@@ -115,11 +117,15 @@ impl HandshakeError {
     }
     pub fn status(self) -> StatusCode {
         match self {
-            Self::UnsupportedCandidate(s) | Self::Transport(s) | Self::Rejected(s) => s,
+            Self::UnsupportedCandidate(s)
+            | Self::Transport(s)
+            | Self::Rejected(s)
+            | Self::Denied(s) => s,
+            Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         }
     }
     pub fn permits_fallback(self) -> bool {
-        !matches!(self, Self::Rejected(_))
+        matches!(self, Self::UnsupportedCandidate(_) | Self::Transport(_))
     }
 }
 

@@ -3,14 +3,15 @@
 use aipass_agent::{AgentClient, AgentCommandError};
 use aipass_agent_protocol::{
     AgentRequest, ClaudeCliStatus, ClaudeLoginStatus, CommunityLoginInput, CommunityLoginStatus,
-    SensitiveString, SubscriptionImportInput, SubscriptionImportTask,
+    SensitiveString, SubscriptionImportInput, SubscriptionImportTask, SubscriptionPluginAction,
 };
-use aipass_provider_registry::SubscriptionSnapshot;
+use aipass_provider_registry::{plugin_ui::UiText, SubscriptionSnapshot};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod links;
 pub mod options;
+pub mod plugins;
 pub mod presentation;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -22,6 +23,10 @@ pub struct Provider {
     #[serde(default)]
     pub local_authorization: bool,
     #[serde(default)]
+    pub plugin: bool,
+    #[serde(default)]
+    pub plugin_digest: Option<String>,
+    #[serde(default)]
     pub methods: Vec<Method>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -30,7 +35,7 @@ pub struct Method {
     pub index: usize,
     #[serde(rename = "type")]
     pub kind: String,
-    pub label: String,
+    pub label: UiText,
     pub label_key: Option<String>,
     pub hint_key: Option<String>,
     #[serde(default)]
@@ -44,9 +49,23 @@ pub struct Prompt {
     pub key: String,
     #[serde(rename = "type")]
     pub kind: String,
-    pub message: String,
+    pub message: UiText,
     pub message_key: Option<String>,
-    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub help: Option<UiText>,
+    pub placeholder: Option<UiText>,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub min: Option<i64>,
+    #[serde(default)]
+    pub max: Option<i64>,
+    #[serde(default)]
+    pub max_length: Option<usize>,
+    #[serde(default)]
+    pub when: Option<plugins::PromptCondition>,
+    #[serde(default)]
+    pub required: bool,
     #[serde(default)]
     pub retain: bool,
     #[serde(default)]
@@ -56,7 +75,7 @@ pub struct Prompt {
 #[serde(rename_all = "camelCase")]
 pub struct Choice {
     pub value: String,
-    pub label: String,
+    pub label: UiText,
     pub label_key: Option<String>,
 }
 
@@ -106,6 +125,7 @@ pub enum Operation {
     Install(String),
     Import(SubscriptionImportInput),
     OpenLocation { ticket: Uuid, source_id: Uuid },
+    Plugin(SubscriptionPluginAction),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -120,6 +140,9 @@ pub enum Kind {
     Console(Uuid),
     External,
     Import,
+    PluginList,
+    PluginInspect,
+    PluginMutate,
 }
 impl Operation {
     pub fn kind(&self) -> Kind {
@@ -134,6 +157,16 @@ impl Operation {
             Self::Refresh(id) => Kind::Refresh(*id),
             Self::Import(_) => Kind::Import,
             Self::Console(id, _) => Kind::Console(*id),
+            Self::Plugin(SubscriptionPluginAction::List) => Kind::PluginList,
+            Self::Plugin(
+                SubscriptionPluginAction::Inspect { .. }
+                | SubscriptionPluginAction::InspectGithub { .. },
+            ) => Kind::PluginInspect,
+            Self::Plugin(
+                SubscriptionPluginAction::Enable { .. }
+                | SubscriptionPluginAction::EnableGithub { .. }
+                | SubscriptionPluginAction::Disable { .. },
+            ) => Kind::PluginMutate,
             Self::OpenLogin(_)
             | Self::OpenPublic(_)
             | Self::Install(_)
@@ -156,7 +189,9 @@ pub enum Outcome {
     Cli(ClaudeCliStatus),
     Login(Login),
     Import(SubscriptionImportTask),
-    Refreshed(SubscriptionSnapshot),
+    Refreshed(Box<SubscriptionSnapshot>),
+    Plugins(Vec<plugins::PluginSummary>),
+    PluginPreview(Box<plugins::PluginSummary>),
     Done,
 }
 #[derive(Clone)]
@@ -264,7 +299,7 @@ fn execute(operation: Operation, client: &AgentClient) -> Result<Outcome, AgentC
         }
         Operation::Refresh(entry_id) => client
             .request(&AgentRequest::CommunityRefresh { entry_id })
-            .map(Outcome::Refreshed),
+            .map(|snapshot| Outcome::Refreshed(Box::new(snapshot))),
         Operation::Import(input) => client
             .request(&AgentRequest::SubscriptionImportStart { input })
             .map(Outcome::Import),
@@ -305,5 +340,21 @@ fn execute(operation: Operation, client: &AgentClient) -> Result<Outcome, AgentC
             links::open_location(&path)?;
             Ok(Outcome::Done)
         }
+        Operation::Plugin(operation) => match &operation {
+            SubscriptionPluginAction::List => client
+                .request(&AgentRequest::SubscriptionPlugin { operation })
+                .map(Outcome::Plugins),
+            SubscriptionPluginAction::Inspect { .. }
+            | SubscriptionPluginAction::InspectGithub { .. } => client
+                .request(&AgentRequest::SubscriptionPlugin { operation })
+                .map(|p| Outcome::PluginPreview(Box::new(p))),
+            SubscriptionPluginAction::Enable { .. }
+            | SubscriptionPluginAction::EnableGithub { .. }
+            | SubscriptionPluginAction::Disable { .. } => {
+                let _: serde_json::Value =
+                    client.request(&AgentRequest::SubscriptionPlugin { operation })?;
+                Ok(Outcome::Done)
+            }
+        },
     }
 }

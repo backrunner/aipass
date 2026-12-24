@@ -212,6 +212,7 @@ pub(crate) async fn read_with_client(
         feedback: Default::default(),
         policy: Default::default(),
         history_owner: None,
+        devin_history: None,
         session_binding: String::new(),
         cancellation: cancelled,
         refreshing,

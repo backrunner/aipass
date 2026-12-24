@@ -66,7 +66,7 @@ impl Pool {
             let keep = targets.iter().any(|target| {
                 target.config.id == entry.owner
                     && target.upstream_kind == aipass_proxy::UpstreamKind::CommunitySubscription
-                    && format!("{:x}", Sha256::digest(target.api_key.as_bytes())) == entry.binding
+                    && crate::subscriptions::binding::matches_route(&entry.binding, &target.api_key)
                     && target.upstream_proxy == entry.outbound
             });
             if !keep {
@@ -114,29 +114,35 @@ pub(crate) fn history_owner(body: &Value, targets: &[ResolvedTarget]) -> Result<
     let pool = pool()
         .lock()
         .map_err(|_| "Cursor session coordinator unavailable")?;
-    let mut owner = None;
-    for id in aipass_proxy::subscription_history_call_ids(body)
-        .into_iter()
-        .filter(|id| id.starts_with("call_aipass_cursor_"))
-    {
-        let Some((id, binding, when)) = pool.calls.get(id) else {
-            return Err("Cursor session history expired; start a new conversation".into());
-        };
-        if when.elapsed() > Duration::from_secs(86400)
-            || !targets.iter().any(|target| {
-                target.config.id == *id
-                    && format!("{:x}", Sha256::digest(target.api_key.as_bytes())) == *binding
-            })
-        {
-            return Err("Cursor session account changed; start a new conversation".into());
-        }
-        if owner.is_some_and(|old| old != *id) {
-            return Err("Cursor history mixes accounts".into());
-        }
-        owner = Some(*id);
-    }
-    Ok(owner)
+    pool.history_owner(body, targets)
 }
+impl Pool {
+    fn history_owner(&self, body: &Value, targets: &[ResolvedTarget]) -> Result<Option<Id>> {
+        let mut owner = None;
+        for id in aipass_proxy::subscription_history_call_ids(body)
+            .into_iter()
+            .filter(|id| id.starts_with("call_aipass_cursor_"))
+        {
+            let Some((id, binding, when)) = self.calls.get(id) else {
+                return Err("Cursor session history expired; start a new conversation".into());
+            };
+            if when.elapsed() > Duration::from_secs(86400)
+                || !targets.iter().any(|target| {
+                    target.config.id == *id
+                        && crate::subscriptions::binding::matches_route(binding, &target.api_key)
+                })
+            {
+                return Err("Cursor session account changed; start a new conversation".into());
+            }
+            if owner.is_some_and(|old| old != *id) {
+                return Err("Cursor history mixes accounts".into());
+            }
+            owner = Some(*id);
+        }
+        Ok(owner)
+    }
+}
+
 fn validate(state: &State, body: &Value) -> Result<()> {
     let messages = body["messages"]
         .as_array()
@@ -200,6 +206,31 @@ fn validate(state: &State, body: &Value) -> Result<()> {
     }
     Ok(())
 }
+impl Entry {
+    fn reserve(&self, c: &Context, signature: [u8; 32], body: &Value) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Cursor session unavailable")?;
+        if state.closed {
+            return Ok(false);
+        }
+        if state.busy {
+            return Err("Cursor conversation already has an active turn".into());
+        }
+        if !state.parked
+            || self.binding != c.session_binding
+            || self.session != c.session
+            || self.context != signature
+            || self.outbound != c.outbound
+        {
+            return Err("Cursor account or context changed; restart the conversation".into());
+        }
+        validate(&state, body)?;
+        state.busy = true;
+        Ok(true)
+    }
+}
 fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
     let owner = c.history_owner.ok_or("Cursor account binding missing")?;
     if c.session_binding.is_empty() {
@@ -225,7 +256,7 @@ fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
         .find(|entry| {
             entry.owner == owner
                 && result_id.map_or_else(
-                    || entry.session == c.session,
+                    || !c.session.is_empty() && entry.session == c.session,
                     |id| {
                         entry
                             .state
@@ -236,24 +267,7 @@ fn entry(c: &Context, model: &str, body: &Value) -> Result<Arc<Entry>> {
         })
         .cloned();
     if let Some(entry) = existing {
-        let mut state = entry
-            .state
-            .lock()
-            .map_err(|_| "Cursor session unavailable")?;
-        if !state.closed {
-            if state.busy {
-                return Err("Cursor conversation already has an active turn".into());
-            }
-            if !state.parked
-                || entry.binding != c.session_binding
-                || entry.context != signature
-                || entry.outbound != c.outbound
-            {
-                return Err("Cursor account or context changed; restart the conversation".into());
-            }
-            validate(&state, body)?;
-            state.busy = true;
-            drop(state);
+        if entry.reserve(c, signature, body)? {
             return Ok(entry);
         }
     }

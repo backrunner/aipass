@@ -12,6 +12,7 @@ pub(crate) struct PrefetchedSse {
 pub(crate) struct PrefetchError {
     pub(crate) message: String,
     pub(crate) confirmed_failure: bool,
+    pub(crate) denied: bool,
 }
 
 impl From<String> for PrefetchError {
@@ -19,6 +20,7 @@ impl From<String> for PrefetchError {
         Self {
             message,
             confirmed_failure: false,
+            denied: false,
         }
     }
 }
@@ -50,6 +52,7 @@ pub(crate) async fn prefetch_sse_event(
                 return Err(PrefetchError {
                     message: "upstream returned an error event".into(),
                     confirmed_failure: !sse_event_reports_output(protocol, event),
+                    denied: rejection::event_denied(event),
                 });
             }
             if sse_event_is_heartbeat(event) {

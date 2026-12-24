@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -27,7 +28,14 @@ assert.equal(
   false,
   "Refusing an existing credential-store session",
 );
-const artifacts = readFileSync(resolve(process.argv[2] ?? "rust-test-artifacts.jsonl"), "utf8");
+const artifactPath = resolve(process.argv[2] ?? "rust-test-artifacts.jsonl");
+const artifacts = existsSync(artifactPath)
+  ? readFileSync(artifactPath, "utf8")
+  : execFileSync(
+      "cargo",
+      ["test", "--workspace", "--lib", "--no-run", "--message-format=json"],
+      { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
+    );
 const root = mkdtempSync("/tmp/aipass-native-");
 const env = {
   ...process.env,
@@ -89,7 +97,14 @@ try {
     ],
   ]) {
     const executable = testExecutable(artifacts, name);
-    assert.ok(execFileSync(executable, ["--list"], { env, encoding: "utf8", timeout: 10_000 }).includes(test), `Missing native credential test: ${test}`);
+    assert.ok(
+      execFileSync(executable, ["--list"], {
+        env,
+        encoding: "utf8",
+        timeout: 10_000,
+      }).includes(test),
+      `Missing native credential test: ${test}`,
+    );
     execFileSync(executable, ["--exact", test, "--ignored", "--nocapture"], {
       env,
       stdio: "inherit",

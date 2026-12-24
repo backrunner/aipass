@@ -365,7 +365,6 @@ fn require_installed(
 ) -> ServiceResult<()> {
     with_vault(state, true, |vault| {
         let home = home_dir(vault)?;
-        let dirs = aipass_config_writers::cli_discovery::search_dirs();
         #[cfg(test)]
         let dirs = if crate::server::TOOL_HOME_OVERRIDES
             .lock()
@@ -374,8 +373,10 @@ fn require_installed(
         {
             vec![home.join(".local/bin"), home.join(".grok/bin")]
         } else {
-            dirs
+            aipass_config_writers::cli_discovery::search_dirs()
         };
+        #[cfg(not(test))]
+        let dirs = aipass_config_writers::cli_discovery::search_dirs();
         if aipass_config_writers::detect_tool_in(Some(&home), &dirs, tool).is_installed() {
             Ok(())
         } else {

@@ -424,11 +424,9 @@ pub struct KiroStream {
     metadata: bool,
     usage: Value,
     stop: String,
-    window: u64,
-    pct: f64,
 }
 impl KiroStream {
-    pub fn new(model: &str, id: &str, budget: u64, window: u64) -> Self {
+    pub fn new(model: &str, id: &str, budget: u64, _context_window: u64) -> Self {
         Self {
             status: None,
             frames: AwsFrames::default(),
@@ -445,8 +443,6 @@ impl KiroStream {
             metadata: false,
             usage: json!({"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}),
             stop: String::new(),
-            window,
-            pct: 0.0,
         }
     }
     fn close(&mut self, out: &mut Vec<Vec<u8>>) -> Result<(), String> {
@@ -599,10 +595,6 @@ impl KiroStream {
                             .checked_add(value)
                             .ok_or("Kiro token usage overflow")?);
                     }
-                    self.pct = u["contextUsagePercentage"].as_f64().unwrap_or(self.pct);
-                }
-                "contextUsageEvent" => {
-                    self.pct = v["contextUsagePercentage"].as_f64().unwrap_or(self.pct)
                 }
                 _ => {}
             }
@@ -625,21 +617,14 @@ impl KiroStream {
             self.text(false, &text, &mut out)?;
         }
         self.close(&mut out)?;
-        if self.usage["input_tokens"] == 0
-            && self.usage["cache_read_input_tokens"] == 0
-            && self.usage["cache_creation_input_tokens"] == 0
-            && self.pct > 0.0
-            && self.window > 0
-        {
-            self.usage["input_tokens"] =
-                json!((self.pct / 100.0 * self.window as f64).floor() as u64);
-        }
-        let stop = if self.tools > 0 {
-            "tool_use"
+        // Context occupancy includes earlier turns. Only vendor token counts
+        // are measurements of usage for the current generation.
+        let stop = if self.stop.eq_ignore_ascii_case("content_filtered") {
+            "refusal"
         } else if self.stop.eq_ignore_ascii_case("max_tokens") {
             "max_tokens"
-        } else if self.stop.eq_ignore_ascii_case("content_filtered") {
-            "refusal"
+        } else if self.tools > 0 {
+            "tool_use"
         } else {
             "end_turn"
         };
@@ -695,6 +680,27 @@ mod tests {
                 json!({"tokenUsage":{"inputTokens":1}})
             ))
             .is_err());
+    }
+    #[test]
+    fn context_occupancy_is_never_billed_as_input_and_filter_beats_tool_use() {
+        let mut stream = KiroStream::new("m", "id", 0, 200_000);
+        stream
+            .push(&aws_event(
+                "toolUseEvent",
+                json!({"toolUseId":"a","name":"lookup","input":"{}"}),
+            ))
+            .unwrap();
+        stream
+            .push(&aws_event(
+                "contextUsageEvent",
+                json!({"contextUsagePercentage":50.0}),
+            ))
+            .unwrap();
+        stream.push(&aws_event("metadataEvent", json!({"stopReason":"content_filtered","tokenUsage":{"inputTokens":0,"outputTokens":7}}))).unwrap();
+        let frames = String::from_utf8(stream.finish().unwrap().concat()).unwrap();
+        assert!(frames.contains(r#""input_tokens":0"#), "{frames}");
+        assert!(frames.contains(r#""stop_reason":"refusal""#), "{frames}");
+        assert!(frames.contains(r#""output_tokens":7"#), "{frames}");
     }
     fn aws_event(kind: &str, body: Value) -> Vec<u8> {
         let key = b":event-type";

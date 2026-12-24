@@ -3,7 +3,10 @@ use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use semver::Version;
 use serde::Deserialize;
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 const API: &str = "https://api.github.com/repos/backrunner/aipass/releases";
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
@@ -56,21 +59,66 @@ pub(super) fn bounded(mut response: reqwest::blocking::Response, limit: u64) -> 
 }
 
 pub fn check_cli(channel: UpdateChannel, current: &str, timeout: Duration) -> Result<CliRelease> {
-    let client = client(timeout)?;
-    let response = if channel == UpdateChannel::Official {
-        client.get(format!("{API}/latest"))
-    } else {
-        client.get(API).query(&[("per_page", "100")])
+    check_metadata(&client(timeout)?, API, channel, current, timeout)
+}
+
+fn check_metadata(
+    client: &Client,
+    api: &str,
+    channel: UpdateChannel,
+    current: &str,
+    timeout: Duration,
+) -> Result<CliRelease> {
+    let started = Instant::now();
+    let mut selected = None;
+    for page in 1_u32.. {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            bail!("release metadata check timed out");
+        }
+        let official = channel == UpdateChannel::Official;
+        let request = if official {
+            client.get(format!("{api}/latest"))
+        } else {
+            client.get(api).query(&[("per_page", 100), ("page", page)])
+        };
+        let response = request
+            .timeout(remaining)
+            .send()
+            .context("failed to fetch official release metadata")?;
+        // The list endpoint has numbered pages. Keep the origin fixed and only
+        // use GitHub's next relation to decide whether to read the next page.
+        let more = !official
+            && response
+                .headers()
+                .get_all(reqwest::header::LINK)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|link| {
+                    link.split(';')
+                        .skip(1)
+                        .any(|part| part.trim() == "rel=\"next\"")
+                });
+        let bytes = bounded(response, MAX_METADATA)?;
+        let releases: Vec<Release> = if official {
+            vec![serde_json::from_slice(&bytes)?]
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        if let Some(candidate) = latest(releases, channel) {
+            if selected
+                .as_ref()
+                .is_none_or(|(version, _)| &candidate.0 > version)
+            {
+                selected = Some(candidate);
+            }
+        }
+        if !more {
+            break;
+        }
     }
-    .send()
-    .context("failed to fetch official release metadata")?;
-    let bytes = bounded(response, MAX_METADATA)?;
-    let releases: Vec<Release> = if channel == UpdateChannel::Official {
-        vec![serde_json::from_slice(&bytes)?]
-    } else {
-        serde_json::from_slice(&bytes)?
-    };
-    select_release(releases, channel, current, timeout)
+    release_outcome(selected, current, timeout)
 }
 
 fn channel_matches(version: &Version, channel: UpdateChannel) -> bool {
@@ -82,14 +130,8 @@ fn channel_matches(version: &Version, channel: UpdateChannel) -> bool {
     }
 }
 
-fn select_release(
-    releases: Vec<Release>,
-    channel: UpdateChannel,
-    current: &str,
-    timeout: Duration,
-) -> Result<CliRelease> {
-    let current_version = Version::parse(current)?;
-    let (version, release) = releases
+fn latest(releases: Vec<Release>, channel: UpdateChannel) -> Option<(Version, Release)> {
+    releases
         .into_iter()
         .filter(|release| !release.draft)
         .filter_map(|release| {
@@ -99,7 +141,15 @@ fn select_release(
         })
         .filter(|(version, _)| channel_matches(version, channel))
         .max_by(|(a, _), (b, _)| a.cmp(b))
-        .context("no published release in the selected channel")?;
+}
+
+fn release_outcome(
+    selected: Option<(Version, Release)>,
+    current: &str,
+    timeout: Duration,
+) -> Result<CliRelease> {
+    let current_version = Version::parse(current)?;
+    let (version, release) = selected.context("no published release in the selected channel")?;
     let mut outcome = UpdateOutcome::new("cli", current);
     outcome.latest_version = Some(version.to_string());
     outcome.available = version > current_version;
@@ -149,6 +199,56 @@ fn select_release(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn select_release(
+        releases: Vec<Release>,
+        channel: UpdateChannel,
+        current: &str,
+        timeout: Duration,
+    ) -> Result<CliRelease> {
+        release_outcome(latest(releases, channel), current, timeout)
+    }
+    #[test]
+    fn prerelease_check_finds_later_pages_and_ranks_versions_across_them() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let mock = std::thread::spawn(move || {
+            for (index, tag) in ["v3.0.0-nightly.1", "v2.0.0-beta.9", "v2.0.0-beta.10"]
+                .iter()
+                .enumerate()
+            {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&socket).read_line(&mut line).unwrap();
+                assert!(
+                    line.starts_with(&format!("GET /releases?per_page=100&page={} ", index + 1))
+                );
+                let body =
+                    serde_json::json!([{"tag_name":tag,"draft":false,"assets":[]}]).to_string();
+                let link = if index < 2 {
+                    "Link: </releases>; rel=\"prev\", </releases>; rel=\"next\"\r\n"
+                } else {
+                    ""
+                };
+                write!(socket,"HTTP/1.1 200 OK\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let r = check_metadata(
+            &client,
+            &format!("http://{addr}/releases"),
+            UpdateChannel::Beta,
+            "3.0.0",
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(r.outcome.latest_version.as_deref(), Some("2.0.0-beta.10"));
+        assert!(!r.outcome.available);
+        mock.join().unwrap();
+    }
     fn release(tag: &str) -> Release {
         Release {
             tag_name: tag.into(),

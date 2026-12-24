@@ -235,6 +235,7 @@ pub(crate) struct RuntimeState {
     pub(crate) stats: Arc<Mutex<RuntimeStats>>,
     pub(crate) usage: Arc<UsageStore>,
     pub(crate) health: Arc<Mutex<HashMap<Uuid, TargetHealth>>>,
+    pub(crate) rate_limits: Arc<Mutex<rate_limit::CredentialRateLimits>>,
     pub(crate) image_capabilities: Arc<Mutex<images::Ledger>>,
     pub(crate) ws_health:
         Arc<Mutex<HashMap<websocket::capability::Key, websocket::capability::Health>>>,

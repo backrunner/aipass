@@ -42,6 +42,29 @@ impl Change {
             after,
         })
     }
+
+    fn verify(&self, expected: Option<&[u8]>) -> Result<()> {
+        if self.resource.read()?.as_deref().map(|v| v.as_slice()) != expected {
+            bail!("tool credentials changed externally");
+        }
+        Ok(())
+    }
+
+    fn restore_if_applied(
+        &self,
+        write: &mut impl FnMut(&Resource, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        if self.before != self.after {
+            let current = self.resource.read()?;
+            let bytes = current.as_deref().map(|v| v.as_slice());
+            if bytes == self.after.as_deref() {
+                write(&self.resource, self.before.as_deref())?;
+            } else if bytes != self.before.as_deref() {
+                bail!("tool credentials changed externally; recovery requires retry");
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub struct Transaction {
@@ -79,8 +102,30 @@ impl Transaction {
         root.join(format!("{id}.aiptransaction"))
     }
     pub fn save(&self, root: &Path, key: &[u8; 32]) -> Result<PathBuf> {
+        self.save_snapshot(root, key, &self.changes, &self.metadata)
+    }
+    fn save_snapshot(
+        &self,
+        root: &Path,
+        key: &[u8; 32],
+        changes: &[Change],
+        metadata: &Value,
+    ) -> Result<PathBuf> {
+        // Existing journals and backups use this same encrypted payload format.
+        #[derive(Serialize)]
+        struct Snapshot<'a> {
+            operation_id: Uuid,
+            committed: bool,
+            changes: &'a [Change],
+            metadata: &'a Value,
+        }
         let path = Self::path(root, self.operation_id);
-        let raw = Zeroizing::new(serde_json::to_vec(self)?);
+        let raw = Zeroizing::new(serde_json::to_vec(&Snapshot {
+            operation_id: self.operation_id,
+            committed: self.committed,
+            changes,
+            metadata,
+        })?);
         let aad = format!(
             "aipass-tool-transaction;v=1;operation={}",
             self.operation_id
@@ -112,32 +157,65 @@ impl Transaction {
         Ok(value)
     }
     pub fn apply(&self) -> Result<()> {
-        self.apply_with(|resource, bytes| resource.write(bytes))
+        self.apply_with(None, |resource, bytes| resource.write(bytes))
+    }
+    /// Record each intended write before touching its resource. The full metadata
+    /// becomes recoverable only when the caller can begin its vault writes.
+    pub fn apply_recorded(&self, root: &Path, key: &[u8; 32]) -> Result<PathBuf> {
+        self.apply_with(Some((root, key)), |resource, bytes| resource.write(bytes))?;
+        Ok(Self::path(root, self.operation_id))
     }
     fn apply_with(
         &self,
+        journal: Option<(&Path, &[u8; 32])>,
         mut write: impl FnMut(&Resource, Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
-        // Validate the entire preimage before changing any resource.
-        for c in &self.changes {
-            if c.resource.read()?.as_deref().map(|v| v.as_slice()) != c.before.as_deref() {
-                bail!("tool credentials changed externally");
+        let mut attempted = 0;
+        let result = (|| {
+            for change in &self.changes {
+                change.verify(change.before.as_deref())?;
             }
+            for (index, change) in self.changes.iter().enumerate() {
+                if change.before != change.after {
+                    if let Some((root, key)) = journal {
+                        self.save_snapshot(root, key, &self.changes[..=index], &Value::Null)?;
+                    }
+                    change.verify(change.before.as_deref())?;
+                    // A writer can install its bytes before reporting an error.
+                    attempted = index + 1;
+                    write(&change.resource, change.after.as_deref())?;
+                }
+            }
+            // The native tool can refresh a guarded login while another resource is written.
+            for change in &self.changes {
+                change.verify(change.after.as_deref())?;
+            }
+            if let Some((root, key)) = journal {
+                self.save(root, key)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let mut rollback = Ok(());
+            for change in self.changes[..attempted].iter().rev() {
+                if let Err(err) =
+                    change.restore_if_applied(&mut |resource, bytes| resource.write(bytes))
+                {
+                    rollback = Err(err);
+                }
+            }
+            if let Some((root, key)) = journal {
+                if rollback.is_err() {
+                    self.save_snapshot(root, key, &self.changes[..attempted], &Value::Null)?;
+                } else if let Err(err) = fs::remove_file(Self::path(root, self.operation_id)) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(err).context("cannot close aborted tool transaction");
+                    }
+                }
+            }
+            rollback.context("tool rollback incomplete; encrypted recovery retained")?;
         }
-        for c in &self.changes {
-            if c.before == c.after {
-                continue;
-            }
-            if c.resource.read()?.as_deref().map(|v| v.as_slice()) != c.before.as_deref() {
-                bail!("tool credentials changed externally");
-            }
-            if let Err(e) = write(&c.resource, c.after.as_deref()) {
-                self.restore()
-                    .context("tool rollback incomplete; encrypted recovery retained")?;
-                return Err(e);
-            }
-        }
-        Ok(())
+        result
     }
     pub fn restore(&self) -> Result<()> {
         self.restore_with(|resource, bytes| resource.write(bytes))
@@ -155,16 +233,7 @@ impl Transaction {
             }
         }
         for c in self.changes.iter().rev() {
-            if c.before != c.after {
-                let current = c.resource.read()?;
-                let current = current.as_deref().map(|v| v.as_slice());
-                if current != c.before.as_deref() && current != c.after.as_deref() {
-                    bail!("tool credentials changed externally; recovery requires retry");
-                }
-                if current != c.before.as_deref() {
-                    write(&c.resource, c.before.as_deref())?;
-                }
-            }
+            c.restore_if_applied(&mut write)?;
         }
         Ok(())
     }
@@ -224,6 +293,37 @@ mod tests {
         assert!(Transaction::load(&backup, &[8; 32]).is_err());
     }
     #[test]
+    fn external_login_during_apply_aborts_before_vault_metadata_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let login = Resource::File(dir.path().join("login"));
+        let config = Resource::File(dir.path().join("config"));
+        login.write(Some(b"original-login")).unwrap();
+        let tx = Transaction {
+            operation_id: Uuid::new_v4(),
+            committed: false,
+            metadata: serde_json::json!(["pending account switch"]),
+            changes: vec![
+                Change::unchanged(login.clone()).unwrap(),
+                Change::new(config.clone(), Some(b"selected".to_vec())).unwrap(),
+            ],
+        };
+        let result = tx.apply_with(Some((dir.path(), &[3; 32])), |resource, bytes| {
+            resource.write(bytes)?;
+            login.write(Some(b"new-external-login"))
+        });
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("changed externally"));
+        assert!(config.read().unwrap().is_none());
+        assert_eq!(
+            login.read().unwrap().unwrap().as_slice(),
+            b"new-external-login"
+        );
+        assert!(!Transaction::path(dir.path(), tx.operation_id).exists());
+    }
+
+    #[test]
     fn partial_file_or_keychain_write_failure_restores_all_preimages() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("config");
@@ -240,7 +340,7 @@ mod tests {
         };
         tx.save(dir.path(), &[7; 32]).unwrap();
         let error = tx
-            .apply_with(|r, bytes| {
+            .apply_with(None, |r, bytes| {
                 if *r == Resource::File(b.clone()) {
                     bail!("system credential write denied")
                 } else {
@@ -298,6 +398,112 @@ mod tests {
         assert!(item.read().unwrap().is_none());
         assert!(!directory.path().join("config").exists());
     }
+    #[test]
+    fn concurrent_login_during_apply_restores_only_files_this_operation_changed() {
+        for external_value in [b"external-login".as_slice(), b"new-c"] {
+            let dir = tempfile::tempdir().unwrap();
+            let resource = |name: &str| Resource::File(dir.path().join(name));
+            let (a, b, c) = (resource("a"), resource("b"), resource("c"));
+            a.write(Some(b"old-a")).unwrap();
+            b.write(Some(b"old-b")).unwrap();
+            let tx = Transaction {
+                operation_id: Uuid::new_v4(),
+                committed: false,
+                metadata: Value::Null,
+                changes: vec![
+                    Change::new(a.clone(), Some(b"new-a".to_vec())).unwrap(),
+                    Change::new(b.clone(), Some(b"new-b".to_vec())).unwrap(),
+                    Change::new(c.clone(), Some(b"new-c".to_vec())).unwrap(),
+                ],
+            };
+            let journal = Transaction::path(dir.path(), tx.operation_id);
+            assert!(tx
+                .apply_with(Some((dir.path(), &[7; 32])), |r, value| {
+                    if r == &b {
+                        anyhow::bail!("fixture write failed")
+                    }
+                    r.write(value)?;
+                    b.write(Some(b"external-b"))?;
+                    c.write(Some(external_value))
+                })
+                .is_err());
+            assert!(!journal.exists());
+            assert_eq!(a.read().unwrap().unwrap().as_slice(), b"old-a");
+            assert_eq!(b.read().unwrap().unwrap().as_slice(), b"external-b");
+            assert_eq!(c.read().unwrap().unwrap().as_slice(), external_value);
+        }
+    }
+
+    #[test]
+    fn failed_write_after_install_preserves_concurrent_state_and_keeps_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = ["one", "two", "three"].map(|name| Resource::File(dir.path().join(name)));
+        let tx = Transaction {
+            operation_id: Uuid::new_v4(),
+            committed: false,
+            metadata: Value::Null,
+            changes: resources
+                .iter()
+                .map(|r| Change::new(r.clone(), Some(b"fixture-new".to_vec())).unwrap())
+                .collect(),
+        };
+        let journal = Transaction::path(dir.path(), tx.operation_id);
+        assert!(tx
+            .apply_with(Some((dir.path(), &[9; 32])), |r, bytes| {
+                r.write(bytes)?;
+                if r == &resources[2] {
+                    resources[1].write(Some(b"new-external-login"))?;
+                    bail!("write failed after installing bytes");
+                }
+                Ok(())
+            })
+            .is_err());
+        assert!(resources[0].read().unwrap().is_none());
+        assert_eq!(
+            resources[1].read().unwrap().unwrap().as_slice(),
+            b"new-external-login"
+        );
+        assert!(resources[2].read().unwrap().is_none());
+        assert!(Transaction::load(&journal, &[9; 32])
+            .unwrap()
+            .restore()
+            .is_err());
+    }
+
+    #[test]
+    fn interrupted_transaction_recovers_only_its_recorded_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Resource::File(dir.path().join("first"));
+        let later = Resource::File(dir.path().join("later"));
+        let tx = Transaction {
+            operation_id: Uuid::new_v4(),
+            committed: false,
+            metadata: serde_json::json!(["pending vault update"]),
+            changes: [&first, &later]
+                .into_iter()
+                .map(|resource| {
+                    Change::new(resource.clone(), Some(b"same-value".to_vec())).unwrap()
+                })
+                .collect(),
+        };
+        let key = [7; 32];
+        let stop = std::panic::catch_unwind(|| {
+            let _ = tx.apply_with(Some((dir.path(), &key)), |resource, bytes| {
+                resource.write(bytes)?;
+                panic!("fixture process interruption");
+            });
+        });
+        assert!(stop.is_err());
+        later.write(Some(b"same-value")).unwrap();
+        let interrupted =
+            Transaction::load(&Transaction::path(dir.path(), tx.operation_id), &key).unwrap();
+        assert_eq!(interrupted.changes.len(), 1);
+        assert!(interrupted.metadata.is_null());
+        interrupted.restore().unwrap();
+        assert!(first.read().unwrap().is_none());
+        assert_eq!(later.read().unwrap().unwrap().as_slice(), b"same-value");
+    }
+
     #[test]
     fn preimage_conflict_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();

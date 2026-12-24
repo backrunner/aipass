@@ -200,6 +200,27 @@ fn set_references(vault: &Vault, updates: &[RefUpdate], forward: bool) -> Servic
     }
     Ok(())
 }
+fn commit_transaction(
+    state: &AgentState,
+    vault: &Vault,
+    tx: &mut Transaction,
+    key: &[u8; 32],
+    refs: &[RefUpdate],
+) -> ServiceResult<PathBuf> {
+    let root = root(state);
+    let backup = tx.apply_recorded(&root, key).map_err(safe_error)?;
+    let commit = set_references(vault, refs, true).and_then(|()| {
+        tx.committed = true;
+        tx.save(&root, key).map_err(safe_error)
+    });
+    if let Err(error) = commit {
+        tx.restore().map_err(safe_error)?;
+        set_references(vault, refs, false)?;
+        std::fs::remove_file(&backup).map_err(safe_error)?;
+        return Err(error);
+    }
+    Ok(backup)
+}
 fn safe_error(e: impl Into<anyhow::Error>) -> ServiceError {
     let e = e.into();
     let message = e.to_string();
@@ -257,8 +278,10 @@ pub(crate) fn recover(state: &Arc<AgentState>) -> ServiceResult<()> {
         for tx in
             aipass_config_writers::transaction::pending(&root(state), &key).map_err(safe_error)?
         {
-            let refs: Vec<RefUpdate> =
-                serde_json::from_value(tx.metadata.clone()).map_err(safe_error)?;
+            // A file-only checkpoint predates any vault reference update.
+            let refs = serde_json::from_value::<Option<Vec<RefUpdate>>>(tx.metadata.clone())
+                .map_err(safe_error)?
+                .unwrap_or_default();
             tx.restore().map_err(safe_error)?;
             set_references(vault, &refs, false)?;
             refresh_cache(state, vault, &refs)?;

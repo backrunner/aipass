@@ -497,7 +497,7 @@ impl Session {
                                     .chain(self.catalog.trash.iter_mut())
                                     .filter(|e| e.id == *id)
                                 {
-                                    entry.subscription = Some(snapshot.clone());
+                                    entry.subscription = Some((**snapshot).clone());
                                 }
                             }
                             if matches!(

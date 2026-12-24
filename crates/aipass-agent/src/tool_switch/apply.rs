@@ -205,23 +205,7 @@ pub(super) fn apply_prepared(
         changes,
         metadata: serde_json::to_value(&refs).map_err(safe_error)?,
     };
-    let backup = tx.save(&root(state), &key).map_err(safe_error)?;
-    if let Err(error) = tx
-        .apply()
-        .map_err(safe_error)
-        .and_then(|_| set_references(vault, &refs, true))
-    {
-        tx.restore().map_err(safe_error)?;
-        set_references(vault, &refs, false)?;
-        std::fs::remove_file(&backup).map_err(safe_error)?;
-        return Err(error);
-    }
-    tx.committed = true;
-    if let Err(e) = tx.save(&root(state), &key) {
-        tx.restore().map_err(safe_error)?;
-        set_references(vault, &refs, false)?;
-        return Err(safe_error(e));
-    }
+    let backup = commit_transaction(state, vault, &mut tx, &key, &refs)?;
     if route_id.is_some() {
         if let Some(recovery) = &mut recovery {
             recovery.commit();

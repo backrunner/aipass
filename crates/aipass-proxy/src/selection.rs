@@ -290,6 +290,9 @@ pub(crate) fn ordered_route_targets_for_model(
         // Unknown pace follows known weekly observations and retains priority.
         targets.sort_by_key(|target| std::cmp::Reverse(target.quota_pace(now, model)));
     }
+    if let Ok(limits) = state.rate_limits.lock() {
+        targets.retain(|target| limits.remaining(target).is_zero());
+    }
     targets.retain(|target| !circuit_open(state, target.config.id));
     // Weight only eligible peers in the best stability tier, so an unavailable
     // or degraded high-weight provider cannot donate traffic to another peer.
@@ -379,6 +382,37 @@ pub(crate) fn live_route_targets_for_model(
     ordered_route_targets_for_model(state, &snapshot, session_key, model)
 }
 
+/// A prior candidate or an idle WebSocket may outlive a quota refresh.
+pub(crate) fn quota_exhausted(
+    state: &RuntimeState,
+    route_id: Uuid,
+    target: &ResolvedTarget,
+    model: Option<&str>,
+) -> bool {
+    let Ok(config) = state.config.read() else {
+        return true;
+    };
+    let model = target
+        .config
+        .model
+        .as_deref()
+        .or(target.model_override.as_deref())
+        .or(model);
+    config
+        .routes
+        .iter()
+        .find(|r| r.config.id == route_id)
+        .and_then(|r| {
+            r.targets.iter().find(|t| {
+                t.config.id == target.config.id
+                    && t.config.provider_entry_id == target.config.provider_entry_id
+                    && t.config.secret_id == target.config.secret_id
+            })
+        })
+        .and_then(|t| t.quota_usage(now_unix() as u64, model))
+        .is_some_and(|used| used >= 10_000)
+}
+
 pub(crate) fn round_robin_start(state: &RuntimeState, route_id: Uuid, weights: &[u32]) -> usize {
     let counter = {
         let Ok(mut counters) = state.rr_counters.lock() else {
@@ -442,54 +476,13 @@ pub(crate) fn mark_failure(state: &RuntimeState, target_id: Uuid, policy: &Retry
     }
 }
 
-/// HTTP 429 is a temporary throttle, not evidence of an exhausted account.
-/// Honor Retry-After without turning it into a persistent quota snapshot.
-pub(crate) fn mark_rate_limited(
-    state: &RuntimeState,
-    id: Uuid,
-    headers: &HeaderMap,
-    policy: &RetryPolicy,
-) {
-    let duration = headers
-        .get(header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
-                httpdate::parse_http_date(v)
-                    .ok()
-                    .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
-            })
-        })
-        .unwrap_or_else(|| Duration::from_secs(policy.circuit_open_seconds.max(1)))
-        .clamp(Duration::from_secs(1), Duration::from_secs(24 * 3600));
-    if let Ok(mut health) = state.health.lock() {
-        let target = health.entry(id).or_default();
-        let now = Instant::now();
-        target.last_failure_at = Some(now);
-        target.consecutive_successes = 0;
-        target.recovering = true;
-        target.open_until = Some(target.open_until.unwrap_or(now).max(now + duration));
-    }
-    clear_affinity_for_target(state, id);
-    state.usage.log_diagnostic(
-        "warn",
-        format!(
-            "event=proxy.target.rate_limited target_id={id} retry_after_ms={}",
-            duration.as_millis()
-        ),
-    );
-}
-
 #[cfg(test)]
 pub(crate) fn mark_success(state: &RuntimeState, target_id: Uuid) {
     complete_target_success(state, Uuid::nil(), None, target_id, Instant::now(), None);
 }
 
-pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
-    // A response that reached the upstream can still be a target failure:
-    // quota/authentication errors (including 403 insufficient balance),
-    // client errors, redirects and server errors all need to advance the
-    // fallback chain before anything is committed to the caller.
+pub(crate) fn is_upstream_error_status(status: StatusCode) -> bool {
+    // Dispatch non-success replies to the error classifier before choosing a retry.
     status.is_redirection() || status.is_client_error() || status.is_server_error()
 }
 

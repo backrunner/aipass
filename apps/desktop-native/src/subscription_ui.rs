@@ -21,6 +21,9 @@ pub mod fixtures;
 mod imports;
 pub(crate) mod motion;
 mod options;
+mod plugin_fields;
+mod plugin_sections;
+mod plugins;
 mod scroll;
 #[cfg(all(test, feature = "parity-render"))]
 mod tests;
@@ -33,8 +36,11 @@ enum Screen {
     Connect,
     Import,
     Options,
+    Plugins,
 }
 pub struct Subscriptions {
+    plugin_manager: plugins::PluginManagerState,
+    plugin_error: String,
     runtime_options: options::State,
     theme: Theme,
     locale: Locale,
@@ -91,10 +97,15 @@ impl Subscriptions {
     pub(crate) fn apply_appearance(&mut self, dark: bool, cx: &mut gpui::Context<Self>) {
         self.theme = Theme::new(dark);
         self.dark = dark;
-        for input in [&self.query, &self.api_key, &self.code]
-            .into_iter()
-            .chain(self.inputs.values())
-            .chain(self.runtime_options.fields.values())
+        for input in [
+            &self.query,
+            &self.api_key,
+            &self.code,
+            &self.plugin_manager.repository,
+        ]
+        .into_iter()
+        .chain(self.inputs.values())
+        .chain(self.runtime_options.fields.values())
         {
             input.update(cx, |input, cx| {
                 input.set_editor_style(self.theme.input_style());
@@ -133,7 +144,16 @@ impl Subscriptions {
             input.set_placeholder(locale.text("communityConnect.apiPlaceholder"), window, cx)
         });
         let code = input(locale.text("communityConnect.code"), true, window, cx);
-        let subscriptions = [&query, &api_key, &code]
+        let plugin_repo = input(
+            locale.text("subscriptionPlugin.repository"),
+            false,
+            window,
+            cx,
+        );
+        plugin_repo.update(cx, |input, cx| {
+            input.set_placeholder("owner/repository", window, cx)
+        });
+        let subscriptions = [&query, &api_key, &code, &plugin_repo]
             .into_iter()
             .map(|input| {
                 cx.subscribe_in(input, window, |this, input, event, window, cx| {
@@ -143,6 +163,11 @@ impl Subscriptions {
                     {
                         this.submit_code(window, cx);
                     }
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        && *input == this.plugin_manager.repository
+                    {
+                        this.inspect_github_plugin(false, cx);
+                    }
                     if matches!(event, InputEvent::Change) {
                         cx.notify();
                     }
@@ -150,6 +175,20 @@ impl Subscriptions {
             })
             .collect();
         Self {
+            plugin_manager: plugins::PluginManagerState {
+                repository: plugin_repo,
+                plugins: vec![],
+                candidate: None,
+                removing: None,
+                expected_id: String::new(),
+                standalone: false,
+                return_to_connect: false,
+                loading: false,
+                list_failed: false,
+                pending_source: None,
+                error_key: String::new(),
+            },
+            plugin_error: String::new(),
             runtime_options: options::State::default(),
             theme,
             locale,
@@ -324,6 +363,7 @@ impl Subscriptions {
         self.choices.clear();
         self.cli = None;
         self.error.clear();
+        self.plugin_error.clear();
         self.feedback.clear();
         self.cancel_requested = false;
     }
@@ -426,6 +466,24 @@ impl Subscriptions {
     fn translated(&self, key: Option<&str>, fallback: &str) -> String {
         key.map(|k| self.text(k)).unwrap_or_else(|| fallback.into())
     }
+    fn method_label(&self, method: &model::Method) -> String {
+        self.translated(
+            method.label_key.as_deref(),
+            model::plugins::ui_text(&method.label, self.chinese),
+        )
+    }
+    fn prompt_label(&self, prompt: &model::Prompt) -> String {
+        self.translated(
+            prompt.message_key.as_deref(),
+            model::plugins::ui_text(&prompt.message, self.chinese),
+        )
+    }
+    fn choice_label(&self, choice: &model::Choice) -> String {
+        self.translated(
+            choice.label_key.as_deref(),
+            model::plugins::ui_text(&choice.label, self.chinese),
+        )
+    }
     fn name(&self, provider: &Provider) -> String {
         if provider.name_key.is_none() && provider.id.starts_with("minimax-code") {
             self.text(&format!("subscriptionName.{}", provider.id))
@@ -469,7 +527,7 @@ impl Subscriptions {
                 self.usage_pending = false;
                 match completion.result {
                     Ok(Outcome::Refreshed(value)) => {
-                        self.entry.as_mut().unwrap().subscription = Some(value);
+                        self.entry.as_mut().unwrap().subscription = Some(*value);
                         self.usage_error.clear();
                     }
                     Err(error) => self.usage_error = error.message,
@@ -501,9 +559,26 @@ impl Subscriptions {
         if self.pending == Some(completion.kind) {
             self.pending = None;
         }
+        if matches!(
+            completion.kind,
+            Kind::PluginList | Kind::PluginInspect | Kind::PluginMutate
+        ) {
+            self.complete_plugin(completion.kind, completion.result, window, cx);
+            return;
+        }
         match completion.result {
             Err(error) => {
-                self.fail(error.message, cx);
+                if self.provider().is_some_and(|p| p.plugin) {
+                    if let Some(issue) = model::plugins::plugin_issue(&error.message) {
+                        self.plugin_error = issue.into();
+                        self.clear_inputs(window, cx);
+                        self.fail(issue.into(), cx);
+                    } else {
+                        self.fail("subscriptionPlugin.loginFailed".into(), cx);
+                    }
+                } else {
+                    self.fail(error.message, cx);
+                }
                 if completion.kind == Kind::Cancel {
                     self.cancel_requested = false;
                     self.next_poll = Some(Instant::now() + Duration::from_secs(1));
@@ -533,11 +608,31 @@ impl Subscriptions {
                     self.queue(Operation::ClaudeStart, cx);
                 }
             }
-            Ok(Outcome::Login(login)) => {
+            Ok(Outcome::Login(mut login)) => {
                 if let Some(id) = login.entry_id {
                     self.connected = Some(id);
                     self.close(window, cx);
                     return;
+                }
+                if !login.pending && completion.kind != Kind::Cancel {
+                    let raw = login
+                        .error
+                        .take()
+                        .unwrap_or_else(|| "communityConnect.cancelled".into());
+                    let key = if self.provider().is_some_and(|p| p.plugin) {
+                        if let Some(issue) = model::plugins::plugin_issue(&raw) {
+                            self.plugin_error = issue.into();
+                            self.clear_inputs(window, cx);
+                            issue.into()
+                        } else if raw == "communityConnect.cancelled" {
+                            raw
+                        } else {
+                            "subscriptionPlugin.loginFailed".into()
+                        }
+                    } else {
+                        raw
+                    };
+                    self.fail(key, cx);
                 }
                 if login.pending {
                     self.next_poll = Some(Instant::now() + Duration::from_secs(1));
@@ -545,14 +640,6 @@ impl Subscriptions {
                 } else {
                     self.login = None;
                     self.next_poll = None;
-                    if completion.kind != Kind::Cancel {
-                        self.fail(
-                            login
-                                .error
-                                .unwrap_or_else(|| "communityConnect.cancelled".into()),
-                            cx,
-                        );
-                    }
                 }
             }
             Ok(Outcome::Import(task)) => {
@@ -561,7 +648,10 @@ impl Subscriptions {
                 }
                 self.task = Some(task);
             }
-            Ok(Outcome::Done) | Ok(Outcome::Options(_)) => {}
+            Ok(Outcome::Done)
+            | Ok(Outcome::Options(_))
+            | Ok(Outcome::Plugins(_))
+            | Ok(Outcome::PluginPreview(_)) => {}
             Ok(Outcome::Refreshed(_)) => {}
         }
         self.set_disabled(cx);

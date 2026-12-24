@@ -22,11 +22,12 @@ pub(super) fn load(
     context: [u8; 32],
     history: [u8; 32],
 ) -> Option<ClaudeSessionCheckpoint> {
+    let digest: [u8; 32] = Sha256::digest(target.api_key.as_bytes()).into();
     let present = inner.runs.lock().ok()?.values().any(|r| {
         r.owner == target.config.id
             && r.context == context
             && r.history == history
-            && r.fingerprint == Sha256::digest(target.api_key.as_bytes()).as_slice()
+            && r.fingerprint == digest
     });
     if present {
         return None;

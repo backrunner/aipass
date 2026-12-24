@@ -58,7 +58,7 @@ impl Subscriptions {
         self.clear_inputs(window, cx);
         self.inputs.clear();
         self.choices.clear();
-        self._inputs.truncate(3);
+        self._inputs.truncate(4);
         let count = self.provider().map(|p| p.methods.len()).unwrap_or_default();
         if self.picker_focus.items.len() < count {
             self.picker_focus
@@ -79,22 +79,44 @@ impl Subscriptions {
                     self.choices.insert(
                         prompt.key,
                         prompt
-                            .options
-                            .first()
-                            .map(|o| o.value.clone())
+                            .default
+                            .clone()
+                            .or_else(|| prompt.options.first().map(|o| o.value.clone()))
                             .unwrap_or_default(),
                     );
+                } else if matches!(prompt.kind.as_str(), "radio" | "checkbox") {
+                    self.choices.insert(
+                        prompt.key,
+                        prompt.default.clone().unwrap_or_else(|| {
+                            if prompt.kind == "checkbox" {
+                                "false".into()
+                            } else {
+                                String::new()
+                            }
+                        }),
+                    );
                 } else {
-                    let label = self.translated(prompt.message_key.as_deref(), &prompt.message);
+                    let label = self.prompt_label(&prompt);
+                    let placeholder = prompt
+                        .placeholder
+                        .as_ref()
+                        .map(|t| model::plugins::ui_text(t, self.chinese).to_owned())
+                        .unwrap_or_default();
+                    let masked = prompt.kind == "secret";
+                    let initial = prompt.default.clone().unwrap_or_default();
                     let theme = self.theme;
                     let input = cx.new(|cx| {
                         let mut state = InputState::new(window, cx)
-                            .placeholder(prompt.placeholder.unwrap_or_default());
+                            .masked(masked)
+                            .placeholder(placeholder);
                         state.set_editor_style(theme.input_style());
                         state.set_accessibility(
                             InputAccessibility::new(Some(gpui::Role::TextInput))
                                 .with_label(Some(label.into())),
                         );
+                        if !initial.is_empty() {
+                            state.set_value(initial, window, cx);
+                        }
                         state
                     });
                     self._inputs.push(cx.subscribe(&input, |_, _, event, cx| {
@@ -120,6 +142,7 @@ impl Subscriptions {
         if !self.open
             || self.busy()
             || self.pending.is_some()
+            || !self.plugin_error.is_empty()
             || (model::cli_owned(&self.provider) && !self.cli.as_ref().is_some_and(|s| s.available))
         {
             return;
@@ -128,6 +151,11 @@ impl Subscriptions {
             self.queue(Operation::ClaudeStart, cx);
             return;
         }
+        let is_plugin = self.provider().is_some_and(|p| p.plugin);
+        if is_plugin && !self.plugin_inputs_valid(cx) {
+            return;
+        }
+        let plugin_digest = self.provider().and_then(|p| p.plugin_digest.clone());
         let Some(method) = self.method().cloned() else {
             return;
         };
@@ -135,23 +163,29 @@ impl Subscriptions {
         if method.kind == "api" && key.trim().is_empty() {
             return;
         }
-        let mut inputs = BTreeMap::new();
-        for prompt in &method.prompts {
-            let value = if prompt.kind == "select" {
-                self.choices.get(&prompt.key).cloned().unwrap_or_default()
-            } else {
-                self.inputs
-                    .get(&prompt.key)
-                    .map(|i| i.read(cx).value().to_string())
-                    .unwrap_or_default()
-            };
-            inputs.insert(prompt.key.clone(), SensitiveString::new(value));
-        }
+        let inputs = if is_plugin {
+            self.collect_plugin_inputs(&method.prompts, cx)
+        } else {
+            let mut inputs = BTreeMap::new();
+            for prompt in &method.prompts {
+                let value = if prompt.kind == "select" {
+                    self.choices.get(&prompt.key).cloned().unwrap_or_default()
+                } else {
+                    self.inputs
+                        .get(&prompt.key)
+                        .map(|i| i.read(cx).value().to_string())
+                        .unwrap_or_default()
+                };
+                inputs.insert(prompt.key.clone(), SensitiveString::new(value));
+            }
+            inputs
+        };
         self.error.clear();
         self.queue(
             Operation::Start(CommunityLoginInput {
                 entry_id: self.reconnect_entry,
                 provider: self.provider.clone(),
+                plugin_digest,
                 method: self.method,
                 inputs,
                 api_key: (!key.is_empty()).then(|| SensitiveString::new(key)),
@@ -161,14 +195,15 @@ impl Subscriptions {
         // Erase secret fields and their undo state once handed to the typed request.
         self.api_key
             .update(cx, |input, cx| input.set_value("", window, cx));
-        for prompt in method
-            .prompts
-            .iter()
-            .filter(|p| p.kind != "select" && !p.retain)
-        {
+        for prompt in method.prompts.iter().filter(|p| {
+            is_plugin || (!matches!(p.kind.as_str(), "select" | "radio" | "checkbox") && !p.retain)
+        }) {
             if let Some(input) = self.inputs.get(&prompt.key) {
                 input.update(cx, |input, cx| input.set_value("", window, cx));
             }
+        }
+        if is_plugin {
+            self.choices.clear();
         }
         self.set_disabled(cx);
     }

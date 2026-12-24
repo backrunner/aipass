@@ -202,7 +202,7 @@ pub(super) async fn usage(c: &mut Context) -> Result<Value> {
                 .header("User-Agent", "Qoder"),
         )
         .await?;
-        if attempt == 0 && [401, 403].contains(&status) {
+        if attempt == 0 && status == 401 {
             let _refresh = c.refresh_guard()?;
             let dt = c
                 .refresh_json(
@@ -280,6 +280,10 @@ pub(super) async fn usage(c: &mut Context) -> Result<Value> {
         json!({"plan":u["userType"].as_str().or(u["user_type"].as_str()),"until":timestamp(u.get("expiresAt").or(u.get("expires_at")).unwrap_or(&Value::Null)),"windows":windows}),
     )
 }
+pub(super) fn refused_content(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|v| v["code"] == 406 || v["code"] == "406")
+}
+
 pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<()> {
     use aipass_proxy_conversion::providers::qoder::{encode_body, QoderStream};
     let mut config = m["qoder_config"].clone();

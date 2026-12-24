@@ -185,6 +185,11 @@ impl SubscriptionBackend for CommunityBridge {
             return Err("Subscription history mixes accounts".into());
         }
         owner = owner.or(cursor_owner);
+        if let Some(devin) = self.inner.devin_history.owner(payload, targets)? {
+            if owner.replace(devin).is_some_and(|old| old != devin) {
+                return Err("Subscription history mixes accounts".into());
+            }
+        }
         let digests = super::history::digests(payload);
         if !digests.is_empty() {
             let saved: Option<Uuid> = crate::AgentClient::for_vault(self.inner.vault_dir.clone())
@@ -214,6 +219,7 @@ impl SubscriptionBackend for CommunityBridge {
             }
         }
         self.inner.codec.retain_targets(&HashSet::new());
+        self.inner.devin_history.retain_targets(&HashSet::new());
         if let Ok(mut owners) = self.inner.owners.lock() {
             owners.clear();
         }
@@ -239,6 +245,7 @@ impl SubscriptionBackend for CommunityBridge {
             crate::subscriptions::cursor::revoke_owners(&removed);
         }
         self.inner.codec.retain_targets(&ids);
+        self.inner.devin_history.retain_targets(&ids);
         if let Ok(mut runs) = self.inner.runs.lock() {
             runs.retain(|run| {
                 let Some(p) = run.process.upgrade() else {

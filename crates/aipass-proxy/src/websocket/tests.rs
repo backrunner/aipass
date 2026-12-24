@@ -1111,7 +1111,7 @@ async fn websocket_conversion_mixed_route_falls_back_from_responses_http_to_anth
         .reply
         .send(
             Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
+                .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )

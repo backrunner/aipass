@@ -1,6 +1,7 @@
 use super::connect::*;
 use serde_json::{json, Value};
 pub mod models;
+pub mod turn;
 fn double(id: u32, value: f64) -> Vec<u8> {
     [varint((id as u64) << 3 | 1), value.to_le_bytes().to_vec()].concat()
 }
@@ -56,6 +57,15 @@ fn message(
     Ok(out)
 }
 pub fn request(chat: &Value, uid: &str, key: &str, os: &str) -> Result<Vec<u8>, String> {
+    request_with_history(chat, uid, key, os, &std::collections::BTreeMap::new())
+}
+pub fn request_with_history(
+    chat: &Value,
+    uid: &str,
+    key: &str,
+    os: &str,
+    steps: &std::collections::BTreeMap<usize, turn::SignedStep>,
+) -> Result<Vec<u8>, String> {
     let mut system = vec![];
     let mut tools = vec![];
     if chat["tool_choice"] != "none" {
@@ -102,7 +112,7 @@ pub fn request(chat: &Value, uid: &str, key: &str, os: &str) -> Result<Vec<u8>, 
     let mut pending: Vec<Value> = vec![];
     let mut history_tools = std::collections::BTreeSet::new();
     let mut first_user = true;
-    for m in chat["messages"].as_array().unwrap() {
+    for (index, m) in chat["messages"].as_array().unwrap().iter().enumerate() {
         let role = m["role"].as_str().unwrap_or("");
         if matches!(role, "system" | "developer") {
             continue;
@@ -152,13 +162,22 @@ pub fn request(chat: &Value, uid: &str, key: &str, os: &str) -> Result<Vec<u8>, 
                     .to_owned(),
             );
         }
-        turns.push(message(
+        let mut encoded = message(
             if role == "assistant" { 2 } else { 1 },
             &content,
             &calls,
             "",
             &images,
-        )?);
+        )?;
+        if let Some(step) = steps.get(&index) {
+            if role != "assistant" || calls.is_empty() || uid != step.model {
+                return Err("Devin signature belongs to another model or turn".into());
+            }
+            encoded.extend(string(12, &step.signature));
+            encoded.extend(string(18, "gemini"));
+            encoded.extend(string(22, &step.model));
+        }
+        turns.push(encoded);
         pending = calls;
     }
     for call in pending.drain(..) {
@@ -301,6 +320,7 @@ pub fn variant(families: &Value, model: &str, effort: &str) -> String {
     model.into()
 }
 pub struct DevinStream {
+    capture: Option<turn::Capture>,
     status: Option<u16>,
     frames: Frames,
     chat: ChatStream,
@@ -313,6 +333,7 @@ pub struct DevinStream {
 impl DevinStream {
     pub fn new(model: &str, id: &str) -> Self {
         Self {
+            capture: None,
             status: None,
             frames: Frames::default(),
             chat: ChatStream::new(model, id),
@@ -322,6 +343,16 @@ impl DevinStream {
             tool: None,
             arguments: ToolArguments::default(),
         }
+    }
+    pub fn capture_turn(
+        &mut self,
+        id: uuid::Uuid,
+        save: impl FnOnce(turn::ToolTurn) -> Result<(), String> + Send + 'static,
+    ) {
+        self.capture = Some(turn::Capture {
+            turn: turn::ToolTurn::new(id),
+            save: Box::new(save),
+        });
     }
     pub fn push(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let mut out = vec![];
@@ -345,6 +376,11 @@ impl DevinStream {
                     (3 | 9, Field::Bytes(b)) => {
                         let text = std::str::from_utf8(b).map_err(|_| "invalid Devin text")?;
                         if !text.is_empty() {
+                            if n == 3 {
+                                if let Some(c) = &mut self.capture {
+                                    c.turn.text(text);
+                                }
+                            }
                             out.extend(self.chat.delta(if n == 3 {
                                 json!({"content":text})
                             } else {
@@ -366,8 +402,14 @@ impl DevinStream {
                             self.chat.tools += 1;
                             self.tool = Some(i);
                             self.arguments = ToolArguments::default();
-                            let id = field_text(&f, 1);
-                            out.extend(self.chat.delta(json!({"tool_calls":[{"index":i,"id":if id.is_empty(){format!("{}_tool_{i}",self.chat.id)}else{id},"type":"function","function":{"name":name,"arguments":""}}]})));
+                            let mut id = field_text(&f, 1);
+                            if id.is_empty() {
+                                id = format!("{}_tool_{i}", self.chat.id);
+                            }
+                            if let Some(c) = &mut self.capture {
+                                id = c.turn.open(id, &name)?;
+                            }
+                            out.extend(self.chat.delta(json!({"tool_calls":[{"index":i,"id":id,"type":"function","function":{"name":name,"arguments":""}}]})));
                         }
                         for (n, value) in f {
                             if let (3, Field::Bytes(b)) = (n, value) {
@@ -376,9 +418,17 @@ impl DevinStream {
                                 if !args.is_empty() {
                                     let i = self.tool.ok_or("Devin tool arguments have no call")?;
                                     self.arguments.push(args)?;
+                                    if let Some(c) = &mut self.capture {
+                                        c.turn.arguments(args)?;
+                                    }
                                     out.extend(self.chat.delta(json!({"tool_calls":[{"index":i,"function":{"arguments":args}}]})));
                                 }
                             }
+                        }
+                    }
+                    (10 | 21, Field::Bytes(b)) => {
+                        if let Some(c) = &mut self.capture {
+                            c.turn.signature(n, b)?;
                         }
                     }
                     (5, Field::Int(n)) => self.stop = n,
@@ -417,7 +467,7 @@ impl DevinStream {
             .checked_add(self.usage[1])
             .ok_or("Devin token usage overflow")?;
         let usage = json!({"prompt_tokens":prompt,"completion_tokens":self.usage[1],"total_tokens":total,"prompt_tokens_details":{"cached_tokens":self.usage[3],"cache_write_tokens":self.usage[2]}});
-        self.chat.stop(
+        let terminal = self.chat.stop(
             if self.stop == 10 {
                 "tool_calls"
             } else if self.stop == 3 {
@@ -426,7 +476,14 @@ impl DevinStream {
                 "stop"
             },
             Some(usage),
-        )
+        )?;
+        if let Some(capture) = self.capture.take() {
+            if self.stop == 10 && self.tool.is_some() {
+                capture.turn.validate_type()?;
+                (capture.save)(capture.turn)?;
+            }
+        }
+        Ok(terminal)
     }
 }
 

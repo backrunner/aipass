@@ -43,6 +43,7 @@ impl ProxyHandle {
             .parse()
             .map_err(|_| ProxyError::InvalidConfig("bind address must be host:port".into()))?;
         let ws_health = websocket::capability::initial_health(&config);
+        let rate_limits = rate_limit::CredentialRateLimits::load(&usage)?;
         let state = RuntimeState {
             search_history: Arc::new(Mutex::new(crate::search::History::default())),
             subscription_backend: Arc::new(RwLock::new(None)),
@@ -52,6 +53,7 @@ impl ProxyHandle {
             stats: Arc::new(Mutex::new(RuntimeStats::default())),
             usage,
             health: Arc::new(Mutex::new(HashMap::new())),
+            rate_limits: Arc::new(Mutex::new(rate_limits)),
             image_capabilities: Arc::new(Mutex::new(images::Ledger::default())),
             ws_health: Arc::new(Mutex::new(ws_health)),
             ws_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -123,61 +125,67 @@ impl ProxyHandle {
     }
 
     pub fn status(&self) -> ProxyStatus {
-        let config = self
-            .state
-            .config
-            .read()
-            .map(|config| {
-                let now = Instant::now();
-                let health = self.state.health.lock().ok();
-                let activity = self.state.target_activity.lock().ok();
-                let channels = config
-                    .routes
-                    .iter()
-                    .filter(|route| route.config.enabled)
-                    .flat_map(|route| {
-                        route
-                            .targets
-                            .iter()
-                            .filter(|target| target.config.enabled)
-                            .map(|target| {
-                                let health = health
-                                    .as_ref()
-                                    .and_then(|health| health.get(&target.config.id));
-                                let cooldown = health
-                                    .and_then(|health| health.open_until)
-                                    .map(|until| until.saturating_duration_since(now))
-                                    .unwrap_or_default();
-                                ChannelStatus {
-                                    last_status: health.and_then(|h| h.last_status),
-                                    route_id: route.config.id,
-                                    target_id: target.config.id,
-                                    provider_entry_id: target.config.provider_entry_id,
-                                    secret_id: target.config.secret_id.clone(),
-                                    in_flight_requests: activity
-                                        .as_ref()
-                                        .and_then(|activity| activity.get(&target.config.id))
-                                        .copied()
-                                        .unwrap_or_default(),
-                                    degraded: health.is_some_and(TargetHealth::degraded),
-                                    available: cooldown.is_zero(),
-                                    cooldown_remaining_ms: cooldown.as_millis() as u64,
-                                    websocket_cooling_down: false,
-                                }
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                (
-                    config.enabled,
-                    config
+        let config =
+            self.state
+                .config
+                .read()
+                .map(|config| {
+                    let now = Instant::now();
+                    let health = self.state.health.lock().ok();
+                    let limits = self.state.rate_limits.lock().ok();
+                    let activity = self.state.target_activity.lock().ok();
+                    let channels = config
                         .routes
                         .iter()
                         .filter(|route| route.config.enabled)
-                        .count(),
-                    channels,
-                )
-            })
-            .unwrap_or_default();
+                        .flat_map(|route| {
+                            route
+                                .targets
+                                .iter()
+                                .filter(|target| target.config.enabled)
+                                .map(|target| {
+                                    let health = health
+                                        .as_ref()
+                                        .and_then(|health| health.get(&target.config.id));
+                                    let cooldown = health
+                                        .and_then(|health| health.open_until)
+                                        .map(|until| until.saturating_duration_since(now))
+                                        .unwrap_or_default()
+                                        .max(limits.as_ref().map_or(Duration::ZERO, |limits| {
+                                            limits.remaining(target)
+                                        }));
+                                    ChannelStatus {
+                                        last_status: health.and_then(|h| h.last_status),
+                                        route_id: route.config.id,
+                                        target_id: target.config.id,
+                                        provider_entry_id: target.config.provider_entry_id,
+                                        secret_id: target.config.secret_id.clone(),
+                                        in_flight_requests: activity
+                                            .as_ref()
+                                            .and_then(|activity| activity.get(&target.config.id))
+                                            .copied()
+                                            .unwrap_or_default(),
+                                        degraded: !cooldown.is_zero()
+                                            || health.is_some_and(TargetHealth::degraded),
+                                        available: cooldown.is_zero(),
+                                        cooldown_remaining_ms: u64::try_from(cooldown.as_millis())
+                                            .unwrap_or(u64::MAX),
+                                        websocket_cooling_down: false,
+                                    }
+                                })
+                        })
+                        .collect::<Vec<_>>();
+                    (
+                        config.enabled,
+                        config
+                            .routes
+                            .iter()
+                            .filter(|route| route.config.enabled)
+                            .count(),
+                        channels,
+                    )
+                })
+                .unwrap_or_default();
         let stats = self.state.stats.lock();
         let (
             requests,

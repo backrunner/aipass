@@ -6,11 +6,18 @@ use gpui_base::{Button, Dialog, DialogPopup};
 
 impl Subscriptions {
     pub(super) fn brand(&self, id: &str, title: &str, size: f32) -> gpui::Div {
+        self.brand_kind(id, title, false, size)
+    }
+    pub(super) fn brand_kind(&self, id: &str, title: &str, plugin: bool, size: f32) -> gpui::Div {
         crate::provider_icon::icon(
             id,
             title,
             CredentialKind::OAuth,
-            &ProviderKind::Official,
+            if plugin {
+                &ProviderKind::ThirdParty
+            } else {
+                &ProviderKind::Official
+            },
             size,
             self.dark,
         )
@@ -22,6 +29,8 @@ impl Subscriptions {
             name: "Claude".into(),
             name_key: None,
             local_authorization: false,
+            plugin: false,
+            plugin_digest: None,
             methods: vec![],
         }];
         providers.extend(self.providers.clone());
@@ -86,7 +95,7 @@ impl Subscriptions {
                                     .cursor_pointer()
                                     .accessibility_label(name.clone())
                                     .hover(move |s| s.bg(t.surface2).border_color(t.accent))
-                                    .child(self.brand(&id, &name, 32.))
+                                    .child(self.brand_kind(&id, &name, p.plugin, 32.))
                                     .child(
                                         div()
                                             .flex_1()
@@ -94,8 +103,20 @@ impl Subscriptions {
                                             .text_size(px(12.))
                                             .line_height(px(15.))
                                             .font_weight(FontWeight::BOLD)
+                                            .text_ellipsis()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .child(name),
                                     )
+                                    .when(p.plugin, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.))
+                                                .text_color(t.secondary)
+                                                .child(self.text("subscriptionPlugin.local")),
+                                        )
+                                    })
                                     .child(
                                         svg().path("arrow-right").size(px(16.)).text_color(t.text),
                                     )
@@ -119,6 +140,17 @@ impl Subscriptions {
                     .flex()
                     .gap(px(8.))
                     .flex_shrink_0()
+                    .child(
+                        self.button(
+                            "subscription-plugins",
+                            self.text("subscriptionPlugin.title"),
+                            "puzzle",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_plugins(String::new(), false, false, window, cx)
+                        })),
+                    )
                     .child(
                         self.button(
                             "subscription-import",
@@ -162,8 +194,11 @@ impl Render for Subscriptions {
         let community = self.screen == Screen::Connect && self.provider != "claude";
         let importing = self.screen == Screen::Import;
         let runtime = self.screen == Screen::Options;
+        let managing_plugins = self.screen == Screen::Plugins;
         let title = self.text(if runtime {
             "providerRuntime.title"
+        } else if managing_plugins {
+            "subscriptionPlugin.title"
         } else if importing {
             "subscriptionImport.title"
         } else if self.reconnect_entry.is_some() {
@@ -201,7 +236,11 @@ impl Render for Subscriptions {
                         })
                         .child(
                             svg()
-                                .path("key-round")
+                                .path(if managing_plugins {
+                                    "puzzle"
+                                } else {
+                                    "key-round"
+                                })
                                 .size(px(18.))
                                 .text_color(t.secondary),
                         ),
@@ -259,34 +298,37 @@ impl Render for Subscriptions {
                 Screen::Connect => self.connection(window, cx),
                 Screen::Import => self.import_body(cx),
                 Screen::Options => self.options_content(window, cx),
+                Screen::Plugins => self.plugins_body(window, cx),
             })
-            .child(if importing {
-                self.import_footer(window, cx)
-            } else if community {
-                self.connection_footer(cx)
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .px(px(20.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(t.divider)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(11.))
-                    .line_height(px(14.))
-                    .text_color(t.tertiary)
-                    .child(
-                        svg()
-                            .path("shield-check")
-                            .size(px(14.))
-                            .flex_shrink_0()
-                            .text_color(t.tertiary),
-                    )
-                    .child(self.text("communityConnect.localNote"))
-                    .observe("subscription-footer")
-                    .into_any_element()
+            .when(!managing_plugins, |el| {
+                el.child(if importing {
+                    self.import_footer(window, cx)
+                } else if community {
+                    self.connection_footer(cx)
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .px(px(20.))
+                        .py(px(10.))
+                        .border_t_1()
+                        .border_color(t.divider)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(11.))
+                        .line_height(px(14.))
+                        .text_color(t.tertiary)
+                        .child(
+                            svg()
+                                .path("shield-check")
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(t.tertiary),
+                        )
+                        .child(self.text("communityConnect.localNote"))
+                        .observe("subscription-footer")
+                        .into_any_element()
+                })
             });
         let content = if runtime {
             self.options_content(window, cx)

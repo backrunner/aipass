@@ -19,6 +19,7 @@ pub trait Services: Send + Sync + 'static {
 pub struct Gate {
     requested: AtomicBool,
     retired: AtomicBool,
+    registration: RwLock<()>,
     operations: RwLock<()>,
 }
 
@@ -36,12 +37,47 @@ impl Gate {
         }
         Ok(guard)
     }
-    /// Drain all requests before a user quit, without stopping the resident Agent.
+    /// Guard supervisor registration separately from Agent readiness polls so
+    /// an explicit desktop quit never stalls behind a slow initial cloud sync.
+    pub fn register(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        if self.requested.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire) {
+            bail!("native runtime is suspended");
+        }
+        let guard = self
+            .registration
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("native runtime is suspended"))?;
+        if self.requested.load(Ordering::Acquire) || self.retired.load(Ordering::Acquire) {
+            bail!("native runtime is suspended");
+        }
+        Ok(guard)
+    }
+    /// Drain supervisor registration before a user quit without waiting for an
+    /// in-flight Agent sync poll or stopping the resident Agent.
+    pub fn retire_registration_with(&self, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+        ensure_not_requested(self)?;
+        let result = (|| {
+            let _registration = self
+                .registration
+                .write()
+                .map_err(|_| anyhow::anyhow!("runtime lock poisoned"))?;
+            operation()?;
+            self.retired.store(true, Ordering::Release);
+            Ok(())
+        })();
+        self.requested.store(false, Ordering::Release);
+        result
+    }
+    /// Drain all requests and registrations before fixture teardown.
     pub fn retire_with(&self, operation: impl FnOnce() -> Result<()>) -> Result<()> {
         ensure_not_requested(self)?;
         let result = (|| {
-            let _guard = self
+            let _operations = self
                 .operations
+                .write()
+                .map_err(|_| anyhow::anyhow!("runtime lock poisoned"))?;
+            let _registration = self
+                .registration
                 .write()
                 .map_err(|_| anyhow::anyhow!("runtime lock poisoned"))?;
             operation()?;
@@ -113,6 +149,11 @@ impl Runtime {
         let _guard = self
             .gate
             .operations
+            .write()
+            .map_err(|_| anyhow::anyhow!("native runtime lock poisoned"))?;
+        let _registration = self
+            .gate
+            .registration
             .write()
             .map_err(|_| anyhow::anyhow!("native runtime lock poisoned"))?;
         if self.gate.retired.load(Ordering::Acquire) {

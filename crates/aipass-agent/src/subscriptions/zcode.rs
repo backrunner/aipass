@@ -275,15 +275,16 @@ fn decrypt(key: &[u8], v: &Value) -> Option<String> {
     if p.len() != 3 {
         return None;
     }
-    let iv = URL_SAFE_NO_PAD.decode(p[0].trim_end_matches('=')).ok()?;
-    if iv.len() != 12 {
-        return None;
-    }
+    let iv: [u8; 12] = URL_SAFE_NO_PAD
+        .decode(p[0].trim_end_matches('='))
+        .ok()?
+        .try_into()
+        .ok()?;
     let mut bytes = URL_SAFE_NO_PAD.decode(p[2].trim_end_matches('=')).ok()?;
     bytes.extend(URL_SAFE_NO_PAD.decode(p[1].trim_end_matches('=')).ok()?);
     let plain = Aes256Gcm::new_from_slice(key)
         .ok()?
-        .decrypt(aes_gcm::Nonce::from_slice(&iv), bytes.as_slice())
+        .decrypt((&iv).into(), bytes.as_slice())
         .ok()?;
     String::from_utf8(plain).ok()
 }

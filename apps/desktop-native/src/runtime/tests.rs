@@ -185,3 +185,23 @@ fn retirement_drains_requests_before_cleanup_and_prevents_agent_restarts() {
     worker.join().unwrap();
     assert!(gate.enter().is_err());
 }
+
+#[test]
+fn quit_retirement_drains_registration_without_waiting_for_blocked_agent_poll() {
+    let gate = Arc::new(Gate::default());
+    let agent_poll = gate.enter().unwrap();
+    let registration = gate.register().unwrap();
+    let (done, rx) = mpsc::channel();
+    let closing = gate.clone();
+    let worker = std::thread::spawn(move || {
+        closing.retire_registration_with(|| Ok(())).unwrap();
+        done.send(()).unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    drop(registration);
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(gate.register().is_err());
+    assert!(gate.enter().is_err());
+    drop(agent_poll);
+    worker.join().unwrap();
+}

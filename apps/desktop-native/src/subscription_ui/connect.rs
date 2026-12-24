@@ -319,7 +319,7 @@ impl Subscriptions {
                                             .hover(move |s| {
                                                 s.bg(if active { t.accent_soft } else { t.surface })
                                             })
-                                            .child(self.brand(&id, &name, 24.))
+                                            .child(self.brand_kind(&id, &name, p.plugin, 24.))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -329,6 +329,17 @@ impl Subscriptions {
                                                     .whitespace_nowrap()
                                                     .child(name),
                                             )
+                                            .when(p.plugin, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.))
+                                                        .text_color(t.secondary)
+                                                        .child(
+                                                            self.text("subscriptionPlugin.local"),
+                                                        ),
+                                                )
+                                            })
                                             .when(active, |el| {
                                                 el.child(
                                                     svg()
@@ -393,6 +404,54 @@ impl Subscriptions {
                             .when(!self.error.is_empty(), |el| {
                                 el.child(self.banner(self.error.clone(), false))
                             })
+                            .when(!self.plugin_error.is_empty(), |el| {
+                                let expected = self.provider.clone();
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(8.))
+                                        .when(
+                                            self.plugin_error != "subscriptionPlugin.proxyMode",
+                                            |el| {
+                                                el.child(
+                                                    self.button(
+                                                        "subscription-manage-plugin-error",
+                                                        self.text("subscriptionPlugin.title"),
+                                                        "puzzle",
+                                                        false,
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.show_plugins(
+                                                                expected.clone(),
+                                                                false,
+                                                                true,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
+                                                )
+                                            },
+                                        )
+                                        .child(
+                                            self.button(
+                                                "subscription-plugin-reload",
+                                                self.text("providerRuntime.retry"),
+                                                "",
+                                                false,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.error.clear();
+                                                    this.plugin_error.clear();
+                                                    this.queue(Operation::Catalog, cx);
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
                             .when_some(self.provider(), |el, p| {
                                 el.child(
                                     div()
@@ -400,13 +459,27 @@ impl Subscriptions {
                                         .items_center()
                                         .gap(px(12.))
                                         .flex_shrink_0()
-                                        .child(self.brand(&p.id, &p.name, 48.))
+                                        .child(self.brand_kind(&p.id, &p.name, p.plugin, 48.))
                                         .child(
                                             div()
-                                                .text_size(px(18.))
-                                                .line_height(px(22.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(self.name(p)),
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(18.))
+                                                        .line_height(px(22.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(self.name(p)),
+                                                )
+                                                .when(p.plugin, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(t.secondary)
+                                                            .child(p.id.clone()),
+                                                    )
+                                                }),
                                         ),
                                 )
                             })
@@ -421,6 +494,34 @@ impl Subscriptions {
                             .when(self.provider().is_none(), |el| {
                                 if self.pending == Some(Kind::Catalog) {
                                     el.child(self.paragraph(self.text("common.loading"), 12.))
+                                } else if self.provider.starts_with("plugin.") {
+                                    let expected = self.provider.clone();
+                                    el.child(
+                                        self.paragraph(
+                                            self.text("subscriptionPlugin.missing")
+                                                .replace("{id}", &expected),
+                                            12.,
+                                        ),
+                                    )
+                                    .child(
+                                        self.button(
+                                            "subscription-missing-plugin-manage",
+                                            self.text("subscriptionPlugin.title"),
+                                            "puzzle",
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.show_plugins(
+                                                    expected.clone(),
+                                                    false,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
                                 } else {
                                     el.child(
                                         self.button(
@@ -516,7 +617,8 @@ impl Subscriptions {
     }
     fn connection_fields(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let cli = model::cli_owned(&self.provider);
-        let methods = self
+        let is_plugin = self.provider().is_some_and(|p| p.plugin);
+        let methods: Vec<(String, String)> = self
             .provider()
             .map(|p| {
                 p.methods
@@ -531,7 +633,7 @@ impl Subscriptions {
                                     "subscriptionCli.existing"
                                 })
                             } else {
-                                self.translated(m.label_key.as_deref(), &m.label)
+                                self.method_label(m)
                             },
                         )
                     })
@@ -543,13 +645,39 @@ impl Subscriptions {
             .flex_col()
             .gap(px(12.))
             .flex_shrink_0()
-            .child(self.picker(
-                "method".into(),
-                self.text("communityConnect.method"),
-                self.method.to_string(),
-                methods,
-                (window, cx),
-            ))
+            .when(!is_plugin || methods.len() > 1, |el| {
+                el.child(self.picker(
+                    "method".into(),
+                    self.text("communityConnect.method"),
+                    self.method.to_string(),
+                    methods,
+                    (window, cx),
+                ))
+            })
+            .when(
+                is_plugin && self.provider().is_some_and(|p| p.methods.len() == 1),
+                |el| {
+                    el.when_some(self.method(), |el, method| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .text_color(self.theme.secondary)
+                                        .child(self.text("communityConnect.method")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(self.theme.text)
+                                        .child(self.method_label(method)),
+                                ),
+                        )
+                    })
+                },
+            )
             .when_some(self.method(), |el, method| {
                 let hint = method.hint_key.as_deref().unwrap_or(if cli {
                     "subscriptionCli.hint"
@@ -560,65 +688,70 @@ impl Subscriptions {
                 } else {
                     "communityConnect.browserHint"
                 });
-                el.child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(self.theme.surface2)
-                        .flex()
-                        .items_start()
-                        .gap(px(9.))
-                        .child(
-                            svg()
-                                .path(if method.kind == "api" {
-                                    "key-round"
-                                } else if method.native {
-                                    "terminal"
-                                } else {
-                                    "globe"
-                                })
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .text_color(self.theme.secondary),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.paragraph(self.text(hint), 11.)),
-                        ),
-                )
-                .children(method.prompts.iter().map(|prompt| {
-                    let label = self.translated(prompt.message_key.as_deref(), &prompt.message);
-                    if prompt.kind == "select" {
-                        self.picker(
-                            prompt.key.clone(),
-                            label,
-                            self.choices.get(&prompt.key).cloned().unwrap_or_default(),
-                            prompt
-                                .options
-                                .iter()
-                                .map(|o| {
-                                    (
-                                        o.value.clone(),
-                                        self.translated(o.label_key.as_deref(), &o.label),
-                                    )
-                                })
-                                .collect(),
-                            (window, cx),
-                        )
-                    } else if let Some(input) = self.inputs.get(&prompt.key) {
-                        self.field(
-                            format!("subscription-input-{}", prompt.key),
-                            label,
-                            input,
-                            window,
-                            cx,
-                        )
-                    } else {
-                        div().into_any_element()
-                    }
-                }))
+                el.when(!is_plugin, |el| {
+                    el.child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .bg(self.theme.surface2)
+                            .flex()
+                            .items_start()
+                            .gap(px(9.))
+                            .child(
+                                svg()
+                                    .path(if method.kind == "api" {
+                                        "key-round"
+                                    } else if method.native {
+                                        "terminal"
+                                    } else {
+                                        "globe"
+                                    })
+                                    .size(px(16.))
+                                    .flex_shrink_0()
+                                    .text_color(self.theme.secondary),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.paragraph(self.text(hint), 11.)),
+                            ),
+                    )
+                })
+                .children(if is_plugin {
+                    self.render_plugin_prompts(&method.prompts, window, cx)
+                } else {
+                    method
+                        .prompts
+                        .iter()
+                        .map(|prompt| {
+                            let label = self.prompt_label(prompt);
+                            if prompt.kind == "select" {
+                                self.picker(
+                                    prompt.key.clone(),
+                                    label,
+                                    self.choices.get(&prompt.key).cloned().unwrap_or_default(),
+                                    prompt
+                                        .options
+                                        .iter()
+                                        .map(|o| (o.value.clone(), self.choice_label(o)))
+                                        .collect(),
+                                    (window, cx),
+                                )
+                            } else if let Some(input) = self.inputs.get(&prompt.key) {
+                                self.field(
+                                    format!("subscription-input-{}", prompt.key),
+                                    label,
+                                    input,
+                                    window,
+                                    cx,
+                                )
+                            } else {
+                                div().into_any_element()
+                            }
+                        })
+                        .collect()
+                })
                 .when(method.kind == "api", |el| {
                     el.child(self.field(
                         "subscription-api-key".into(),
@@ -658,15 +791,20 @@ impl Subscriptions {
     }
     pub(super) fn connection_footer(&self, cx: &Context<Self>) -> AnyElement {
         let cli = model::cli_owned(&self.provider);
+        let is_plugin = self.provider().is_some_and(|p| p.plugin);
         let method = self.method();
         let busy = self.busy();
         let disabled = self.pending.is_some()
+            || !self.plugin_error.is_empty()
             || method.is_none()
             || (cli && !self.cli.as_ref().is_some_and(|s| s.available))
+            || (is_plugin && !self.plugin_inputs_valid(cx))
             || method.is_some_and(|m| {
                 m.kind == "api" && self.api_key.read(cx).value().trim().is_empty()
             });
-        let note = if cli {
+        let note = if is_plugin {
+            "subscriptionPlugin.accountNote"
+        } else if cli {
             "subscriptionCli.localNote"
         } else if self.provider().is_some_and(|p| p.local_authorization)
             && method.is_none_or(|m| m.kind != "api")

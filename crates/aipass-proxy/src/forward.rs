@@ -218,6 +218,7 @@ enum AttemptDisposition {
     Abort(Response<BoxBody>),
     /// This request cannot be represented by this target. No request was sent.
     Skip(String),
+    Denied(StatusCode),
     /// Record the failure and move on to the next target or hold round.
     Retry {
         error: String,
@@ -233,6 +234,7 @@ enum WsDisposition {
     Fallback,
     Response(Response<BoxBody>),
     Rejected(StatusCode),
+    Denied(StatusCode),
 }
 
 /// Shared context for one target attempt inside the forwarding loop.
@@ -283,6 +285,23 @@ impl AttemptContext<'_> {
             AttemptDisposition::Abort(error_response(StatusCode::BAD_REQUEST, &error.to_string()))
         }
     }
+    fn denied(&self, upstream_status: StatusCode) -> AttemptDisposition {
+        persist_attempt(
+            &self.state.usage,
+            (self.request_id, self.route.config.id),
+            self.target,
+            self.model.as_deref(),
+            self.attempt_started_at,
+            self.attempt_started,
+            AttemptOutcome::failure(Some(upstream_status), None),
+        );
+        AttemptDisposition::Denied(if upstream_status.is_client_error() {
+            upstream_status
+        } else {
+            StatusCode::FORBIDDEN
+        })
+    }
+
     /// Persist a failed attempt, trip the circuit breaker, and report the
     /// error so the loop can move on to the next target.
     fn fail(
@@ -340,6 +359,7 @@ async fn run_ws_attempt(
             ctx.ws_evidence = evidence;
             WsDisposition::Fallback
         }
+        websocket::upstream::ForwardOutcome::Denied(status) => WsDisposition::Denied(status),
         websocket::upstream::ForwardOutcome::Rejected(status) => WsDisposition::Rejected(status),
     }
 }
@@ -431,6 +451,7 @@ pub(crate) async fn forward_request_inner(
     }
     let mut last_error = None;
     let mut ws_rejection = None;
+    let mut denial = None;
     // Keep an identity for a request that is rejected after every target is
     // filtered by its circuit breaker. Such failures still belong in the
     // request-level usage history and must not disappear from the denominator.
@@ -517,6 +538,9 @@ pub(crate) async fn forward_request_inner(
                 if hold_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                     break 'hold;
                 }
+                let Some(recovery) = RecoveryPermit::acquire(&state, &target) else {
+                    continue;
+                };
                 if target.upstream_kind.is_copilot() {
                     let upstream_model = target.model_override.clone().or_else(|| model.clone());
                     if let Err(error) = copilot::resolve(
@@ -544,9 +568,9 @@ pub(crate) async fn forward_request_inner(
                         ));
                     }
                 }
-                let Some(recovery) = RecoveryPermit::acquire(&state, target.config.id) else {
+                if quota_exhausted(&state, route.config.id, &target, model.as_deref()) {
                     continue;
-                };
+                }
                 let Some(provider_permit) = ProviderPermit::acquire(&state, &target) else {
                     capacity_skipped = true;
                     continue;
@@ -601,11 +625,18 @@ pub(crate) async fn forward_request_inner(
                             return Ok(attach_in_flight_guard(response, Some(target_activity)))
                         }
                         WsDisposition::Fallback => {}
+                        WsDisposition::Denied(status) => {
+                            denial = Some(status);
+                            target_attempts = ctx.attempts;
+                            break 'hold;
+                        }
                         WsDisposition::Rejected(status) => {
                             last_error = Some(format!("WebSocket request rejected ({status})"));
                             ws_rejection = Some(status);
                             target_attempts = ctx.attempts;
-                            if status_affects_circuit(status) {
+                            if status != StatusCode::TOO_MANY_REQUESTS
+                                && status_affects_circuit(status)
+                            {
                                 mark_failure(&state, target.config.id, &route.config.retry);
                             }
                             continue;
@@ -622,6 +653,10 @@ pub(crate) async fn forward_request_inner(
                         return Ok(attach_in_flight_guard(response, Some(target_activity)))
                     }
                     AttemptDisposition::Abort(response) => return Ok(response),
+                    AttemptDisposition::Denied(status) => {
+                        denial = Some(status);
+                        break 'hold;
+                    }
                     AttemptDisposition::Skip(error) => {
                         incompatible_targets.insert(target.config.id);
                         last_error = Some(error);
@@ -671,15 +706,34 @@ pub(crate) async fn forward_request_inner(
     }
 
     let at_capacity = capacity_skipped && target_attempts == 0;
+    let limited = if denial.is_none() && !generation_submitted {
+        rate_limit::all_limited(
+            &state,
+            route.targets.iter().filter(|t| {
+                history_owner.is_none_or(|id| id == t.config.id)
+                    && !incompatible_targets.contains(&t.config.id)
+            }),
+        )
+    } else {
+        None
+    };
     let incompatible = !at_capacity && target_attempts == 0 && !incompatible_targets.is_empty();
-    let final_status = if incompatible {
+    let final_status = if let Some(status) = denial {
+        status
+    } else if limited.is_some() {
+        StatusCode::TOO_MANY_REQUESTS
+    } else if incompatible {
         StatusCode::BAD_REQUEST
     } else if at_capacity {
         StatusCode::TOO_MANY_REQUESTS
     } else {
         ws_rejection.unwrap_or(StatusCode::BAD_GATEWAY)
     };
-    let message = if incompatible {
+    let message = if denial.is_some() {
+        "upstream denied the request"
+    } else if limited.is_some() {
+        "upstream rate limit in effect"
+    } else if incompatible {
         "request cannot be preserved by the available targets"
     } else if at_capacity {
         "all available providers are at their concurrency limit"
@@ -711,7 +765,9 @@ pub(crate) async fn forward_request_inner(
             estimated_cost_micros: 0,
         });
     }
-    Ok(if at_capacity {
+    Ok(if let Some(wait) = limited {
+        rate_limit::limited_response(wait)
+    } else if at_capacity {
         capacity_response()
     } else {
         error_response(final_status, message)

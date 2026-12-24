@@ -32,24 +32,46 @@ pub(super) async fn poll(
     duration: u64,
     interval: u64,
 ) -> Result<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(duration.clamp(1, 600));
-    let mut delay = Duration::from_millis(interval.clamp(1000, 30000));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(duration.min(600));
+    let mut delay = Duration::from_millis(interval.max(1000));
     loop {
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(
+            delay.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+        )
+        .await;
         if tokio::time::Instant::now() >= deadline {
             return Err("The sign-in code expired; start again".into());
         }
-        let reply = raw_json(c.client.post(endpoint).form(&fields.0)).await;
-        let (status, v) = match reply {
-            Ok((status, _)) if status >= 500 => continue,
-            Ok(reply) => reply,
-            Err(_) => continue,
+        let reply = tokio::time::timeout_at(
+            deadline,
+            c.client
+                .post(endpoint)
+                .form(&fields.0)
+                .timeout(Duration::from_secs(30))
+                .send(),
+        )
+        .await
+        .map_err(|_| "The sign-in code expired; start again")?;
+        let response = match reply {
+            Ok(response) if !response.status().is_server_error() => response,
+            _ => {
+                delay = delay.saturating_mul(2);
+                continue;
+            }
         };
+        let status = response.status().as_u16();
+        if status == 429 {
+            return Err("Device sign-in is rate limited; wait before signing in again".into());
+        }
+        let bytes = tokio::time::timeout_at(deadline, read_bytes(response, LIMIT))
+            .await
+            .map_err(|_| "The sign-in code expired; start again")??;
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let state = v["error"].as_str().or(v["status"].as_str()).unwrap_or("");
         match state {
             "authorization_pending" | "pending" => continue,
             "slow_down" => {
-                delay = (delay + Duration::from_secs(5)).min(Duration::from_secs(60));
+                delay = delay.saturating_add(Duration::from_secs(5));
                 continue;
             }
             "" | "success" if (200..300).contains(&status) && !s(&v, "access_token").is_empty() => {
@@ -120,6 +142,19 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use hyper_util::rt::TokioIo;
 
+    #[tokio::test(start_paused = true)]
+    async fn polling_never_shortens_a_vendor_interval_to_fit_the_ticket() {
+        let (c, _, _) = super::super::tests::context(Client::builder().no_proxy().build().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let result = poll(&c, &url, Fields(vec![]), 45, 90_000).await;
+        assert!(result.unwrap_err().contains("expired"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), listener.accept())
+                .await
+                .is_err()
+        );
+    }
     #[tokio::test]
     async fn device_poll_obeys_pending_and_posts_the_bound_grant_once_per_poll() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

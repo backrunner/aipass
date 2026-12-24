@@ -242,7 +242,7 @@ impl Subscriptions {
             Operation::Import(_) => Ok(Outcome::Import(
                 serde_json::from_value(data()["task"].clone()).unwrap(),
             )),
-            Operation::Refresh(_) => Ok(Outcome::Refreshed(snapshot())),
+            Operation::Refresh(_) => Ok(Outcome::Refreshed(Box::new(snapshot()))),
             _ => Err(aipass_agent::AgentCommandError {
                 code: None,
                 message: "Synthetic UI preview: external actions are disabled".into(),

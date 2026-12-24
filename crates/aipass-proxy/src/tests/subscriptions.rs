@@ -64,6 +64,47 @@ fn gemini_native_generation_uses_native_path_auth_and_normalizes_response() {
 }
 
 #[test]
+fn gemini_account_restriction_stops_both_transports_and_silent_retry() {
+    let protocol = ProxyProtocol::OpenAiChatCompletions;
+    let value = json!({"candidates":[{"finishReason":"PUP_LIMITED_DISABLED"}]});
+    for stream in [false, true] {
+        for silent in [false, true] {
+            let (content_type, body) = if stream {
+                ("text/event-stream", format!("data: {value}\n\n"))
+            } else {
+                ("application/json", value.to_string())
+            };
+            let (address, primary) = mock_upstream("200 OK", content_type, body);
+            let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut target = conversion_target(format!("http://{address}"), 0, protocol);
+            target.upstream_kind = UpstreamKind::GeminiNative;
+            target.config.auth_scheme = "google_api_key".into();
+            let mut route = conversion_route(
+                "fixture",
+                protocol,
+                protocol,
+                vec![
+                    target,
+                    conversion_target(
+                        format!("http://{}", spare.local_addr().unwrap()),
+                        1,
+                        protocol,
+                    ),
+                ],
+                2,
+            );
+            route.config.retry.silent_retry = silent;
+            let proxy = super::local_proxy_review::direct_proxy(route);
+            let response = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap().post(format!("http://{}/v1/chat/completions",proxy.bind_addr)).bearer_auth("fixture")
+                .json(&json!({"model":"gemini","messages":[{"role":"user","content":"fixture"}],"stream":stream})).send().unwrap();
+            assert_eq!(response.status(), 403, "stream={stream} silent={silent}");
+            primary.join().unwrap();
+            mock_upstream::assert_no_api_request(&spare);
+        }
+    }
+}
+
+#[test]
 fn quota_order_excludes_only_fresh_exhaustion_and_affinity_stays_eligible() {
     let now = now_unix() as u64;
     let mut a = test_target("http://127.0.0.1:1".into(), 0);
@@ -192,24 +233,41 @@ fn quota_scope_follows_the_effective_model_and_preserves_unrelated_models() {
 #[test]
 fn rate_limit_retry_after_is_temporary_and_does_not_change_quota() {
     let route = single_target_route("rate", "http://127.0.0.1:1".into(), RetryPolicy::default());
-    let target = route.targets[0].config.id;
     let proxy = start_proxy(available_addr(), route.clone());
+    let mut alias = route.targets[0].clone();
+    alias.config.id = Uuid::new_v4();
+    let mut other = alias.clone();
+    other.config.secret_id = "other".into();
     let mut headers = HeaderMap::new();
-    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
-    mark_rate_limited(&proxy.state, target, &headers, &route.config.retry);
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("172800"));
+    mark_rate_limited(
+        &proxy.state,
+        &route.targets[0],
+        retry_after(&headers),
+        &route.config.retry,
+    );
+    mark_rate_limited(
+        &proxy.state,
+        &alias,
+        Some(Duration::from_secs(2)),
+        &route.config.retry,
+    );
+    assert!(proxy.state.rate_limits.lock().unwrap().remaining(&alias) > Duration::from_secs(86400));
+    assert!(RecoveryPermit::acquire(&proxy.state, &alias).is_none());
+    assert!(RecoveryPermit::acquire(&proxy.state, &other).is_some());
     assert!(ordered_route_targets(&proxy.state, &route, None).is_empty());
     assert!(proxy.state.config.read().unwrap().routes[0].targets[0]
         .quota
         .is_empty());
-    proxy
-        .state
-        .health
-        .lock()
-        .unwrap()
-        .get_mut(&target)
-        .unwrap()
-        .open_until = Some(Instant::now() - Duration::from_secs(1));
-    assert_eq!(ordered_route_targets(&proxy.state, &route, None).len(), 1);
+    headers.insert(
+        header::RETRY_AFTER,
+        httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(60))
+            .parse()
+            .unwrap(),
+    );
+    assert!(retry_after(&headers).unwrap() > Duration::from_secs(58));
+    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("invalid"));
+    assert!(retry_after(&headers).is_none());
 }
 
 #[test]

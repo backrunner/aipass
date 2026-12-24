@@ -36,9 +36,12 @@ mod endpoints;
 mod forward;
 mod images;
 mod model_routes;
+mod rate_limit;
+mod rejection;
 mod routing;
 mod runtime;
 mod search;
+pub use search::public_fetch_address;
 mod selection;
 pub use search::{
     ResolvedSearchApi, SearchApiConfig, SearchConfig, SearchModelConfig, SearchVendor,
@@ -79,6 +82,7 @@ pub(crate) use http_body_util::{BodyExt, Full, StreamBody};
 pub(crate) use hyper::body::{Frame, Incoming};
 pub(crate) use hyper::service::service_fn;
 pub(crate) use hyper_util::rt::TokioIo;
+pub(crate) use rate_limit::{mark_rate_limited, retry_after};
 pub(crate) use routing::*;
 pub(crate) use rusqlite::{params, Connection};
 pub(crate) use selection::*;

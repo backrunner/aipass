@@ -355,7 +355,7 @@ pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
     let p = got.fields;
     let opt = s(&p, "login_option");
     let (tokens, mut a) = if matches!(opt, "google" | "github") {
-        let t=json_request(c.client.post(format!("{AUTH}/oauth/token")).header("User-Agent","KiroIDE-1.1.70").json(&json!({"code":p["code"],"code_verifier":verifier,"redirect_uri":format!("{redirect}{}?login_option={opt}",got.path)}))).await?;
+        let t=json_request(c.client.post(format!("{AUTH}/oauth/token")).header("User-Agent",concat!("AIPass/",env!("CARGO_PKG_VERSION"))).json(&json!({"code":p["code"],"code_verifier":verifier,"redirect_uri":format!("{redirect}{}?login_option={opt}",got.path)}))).await?;
         (
             t,
             json!({"type":"oauth","method":"social","region":"us-east-1","loginProvider":opt}),
@@ -423,9 +423,6 @@ pub(super) async fn login(c: &mut Context, method: usize) -> Result<Value> {
     Ok(a)
 }
 pub(super) async fn fresh(c: &mut Context) -> Result<()> {
-    fresh_inner(c, false).await
-}
-async fn fresh_inner(c: &mut Context, mut force: bool) -> Result<()> {
     let mut owner_has_current_grant = false;
     if matches!(s(&c.auth, "source"), "kiro-cli" | "kiro-ide") {
         let mut n = native(&c.auth)?;
@@ -442,15 +439,14 @@ async fn fresh_inner(c: &mut Context, mut force: bool) -> Result<()> {
                     n["profileArn"] = c.auth["profileArn"].clone();
                 }
                 c.save(n).await?;
-                force = false; // refusal applied to the previous access token
                 owner_has_current_grant = true;
             }
         }
     }
     if c.auth["type"] != "api"
-        && (force
-            || (c.auth["expires"].as_u64().unwrap_or(0) > 0
-                && c.auth["expires"].as_u64().unwrap_or(0) <= now() + 120000))
+        && c.auth["expires"]
+            .as_u64()
+            .is_some_and(|expiry| expiry > 0 && expiry <= now() + 120000)
     {
         let _refresh = c.refresh_guard()?;
         let before = c.auth.clone();
@@ -483,7 +479,7 @@ async fn fresh_inner(c: &mut Context, mut force: bool) -> Result<()> {
         let req=match s(&before,"method"){
             "idc"=>c.client.post(format!("https://oidc.{region}.amazonaws.com/token")).json(&json!({"clientId":before["clientId"],"clientSecret":before["clientSecret"],"refreshToken":before["refresh"],"grantType":"refresh_token"})),
             "external-idp"=>{let url=url::Url::parse(s(&before,"tokenURL")).map_err(|_|"invalid Kiro identity provider endpoint")?;if url.scheme()!="https"||!url.username().is_empty()||url.password().is_some(){return Err("invalid Kiro identity provider endpoint".into());}c.client.post(url).form(&[("grant_type","refresh_token"),("client_id",s(&before,"clientId")),("refresh_token",s(&before,"refresh"))])},
-            _=>c.client.post(format!("https://prod.{region}.auth.desktop.kiro.dev/refreshToken")).header("User-Agent","Kiro-Desktop/0.2.13 (darwin; arm64)").json(&json!({"refreshToken":before["refresh"]}))};
+            _=>c.client.post(format!("https://prod.{region}.auth.desktop.kiro.dev/refreshToken")).header("User-Agent",concat!("AIPass/",env!("CARGO_PKG_VERSION"))).json(&json!({"refreshToken":before["refresh"]}))};
         let t = json_request(req).await?;
         let external = before["method"] == "external-idp";
         let access = s(
@@ -632,35 +628,22 @@ pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<
     use aipass_proxy_conversion::providers::kiro::{build_request, KiroStream};
     let model = s(&body, "model");
     let (req, budget) = build_request(&body, model, s(&c.auth, "profileArn"), &c.session)?;
-    let mut response = None;
-    for attempt in 0..2 {
-        let region = region(c)?;
-        let ua=format!("aws-sdk-rust/1.0.0 ua/2.1 os/other lang/rust api/codewhispererstreaming#1.28.3 m/E app/AmazonQ-For-CLI md/appVersion-1.28.3-{}",hex_id());
-        let result = send(
-            signed(
-                c,
-                c.client.post(format!(
-                    "https://runtime.{region}.kiro.dev/generateAssistantResponse"
-                )),
-            )?
-            .header("Accept", "application/vnd.amazon.eventstream")
-            .header("x-amzn-codewhisperer-optout", "true")
-            .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
-            .header("x-amzn-kiro-agent-mode", "vibe")
-            .header("x-amz-user-agent", &ua)
-            .header("User-Agent", ua)
-            .json(&req),
-        )
-        .await?;
-        if attempt == 0 && result.status() == 403 && c.auth["type"] != "api" {
-            fresh_inner(c, true).await?;
-            continue;
-        }
-        response = Some(result);
-        break;
-    }
-    let response = response.ok_or("Kiro token refused")?;
+    let region = region(c)?;
+    let response = send(
+        signed(
+            c,
+            c.client.post(format!(
+                "https://runtime.{region}.kiro.dev/generateAssistantResponse"
+            )),
+        )?
+        .header("Accept", "application/vnd.amazon.eventstream")
+        .header("x-amzn-codewhisperer-optout", "true")
+        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("x-amzn-kiro-agent-mode", "vibe")
+        .header("User-Agent", concat!("AIPass/", env!("CARGO_PKG_VERSION")))
+        .json(&req),
+    )
+    .await?;
     let mut converter = KiroStream::new(
         model,
         &format!("msg_{}", hex_id()),

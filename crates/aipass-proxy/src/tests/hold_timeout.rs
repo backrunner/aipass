@@ -19,7 +19,7 @@ fn hold_on_failure_returns_502_after_max_duration() {
             let body = r#"{"error":{"message":"upstream down"}}"#;
             if write!(
                 stream,
-                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             )

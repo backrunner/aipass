@@ -438,11 +438,12 @@ impl AmToRs {
             }
             "message_stop" => {
                 self.finalize_open(&mut out);
-                let (kind, status) = if self.stop_reason == "max_tokens" {
-                    ("response.incomplete", "incomplete")
-                } else {
-                    ("response.completed", "completed")
-                };
+                let (kind, status) =
+                    if crate::response::am_incomplete_reason(Some(&self.stop_reason)).is_some() {
+                        ("response.incomplete", "incomplete")
+                    } else {
+                        ("response.completed", "completed")
+                    };
                 out.push(emit_typed(kind, &self.response_envelope(kind, status)));
                 self.terminated = true;
             }
@@ -480,7 +481,8 @@ impl AmToRs {
             );
         }
         if status == "incomplete" {
-            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            response["incomplete_details"] =
+                json!({"reason":crate::response::am_incomplete_reason(Some(&self.stop_reason))});
         }
         json!({"type": kind, "response": response})
     }

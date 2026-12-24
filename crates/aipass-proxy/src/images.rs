@@ -251,7 +251,8 @@ fn candidates(
     });
     // Filter before the attempt limit, so excluded targets do not consume slots.
     // Image calls have no Responses lineage and must not steal its affinity.
-    let mut targets = ordered_route_targets(state, &eligible, None);
+    let mut targets =
+        live_route_targets_for_model(state, &eligible, None, metadata.model.as_deref());
     targets.sort_by_key(|target| {
         state.image_capabilities.lock().ok().and_then(|mut ledger| {
             ledger.get(&key(
@@ -266,69 +267,8 @@ fn candidates(
     targets
 }
 
-/// Deliberately conservative: bare 404s, permissions, quota, safety failures,
-/// invalid sizes and generic invalid_request errors are not capability evidence.
-fn unsupported(status: StatusCode, bytes: &[u8]) -> bool {
-    if !matches!(status.as_u16(), 400 | 404 | 405 | 422 | 501) {
-        return false;
-    }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return false;
-    };
-    let Some(error) = value.get("error").filter(|e| e.is_object()) else {
-        return false;
-    };
-    let code = error.get("code").and_then(|v| v.as_str()).unwrap_or("");
-    if matches!(
-        code,
-        "unsupported_endpoint"
-            | "endpoint_not_supported"
-            | "unsupported_model"
-            | "model_not_supported"
-            | "image_generation_not_supported"
-            | "image_edit_not_supported"
-    ) {
-        return true;
-    }
-    let message = error
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let names_image = [
-        "image generation",
-        "image editing",
-        "images/generations",
-        "images/edits",
-        "image_generation",
-        "image_edit",
-    ]
-    .iter()
-    .any(|s| message.contains(s));
-    names_image
-        && [
-            "not supported",
-            "does not support",
-            "unsupported endpoint",
-            "not implemented",
-        ]
-        .iter()
-        .any(|s| message.contains(s))
-        && ![
-            "size",
-            "quality",
-            "format",
-            "background",
-            "parameter",
-            "stream",
-            "permission",
-            "quota",
-            "balance",
-            "policy",
-        ]
-        .iter()
-        .any(|s| message.contains(s))
-}
+mod capability;
+use capability::unsupported;
 
 async fn error_body(response: reqwest::Response) -> Zeroizing<Vec<u8>> {
     let mut body = Zeroizing::new(Vec::new());
@@ -513,6 +453,9 @@ pub(super) async fn forward(
     );
     if targets.is_empty() {
         record_request(&state, false, None);
+        if let Some(wait) = rate_limit::all_limited(&state, &route.targets) {
+            return rate_limit::limited_response(wait);
+        }
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "no eligible provider for this Images API request; providers are disabled, unavailable, or known not to support it");
     }
     let mut final_attempt = None;
@@ -543,7 +486,10 @@ pub(super) async fn forward(
             {
                 continue;
             }
-            let Some(recovery) = RecoveryPermit::acquire(&state, target.config.id) else {
+            if quota_exhausted(&state, route.config.id, &target, metadata.model.as_deref()) {
+                continue;
+            }
+            let Some(recovery) = RecoveryPermit::acquire(&state, &target) else {
                 continue;
             };
             let Some(provider_permit) = ProviderPermit::acquire(&state, &target) else {
@@ -635,6 +581,14 @@ pub(super) async fn forward(
             let status = response.status();
             attempt.status = Some(status);
             if !status.is_success() {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    mark_rate_limited(
+                        &state,
+                        &attempt.target,
+                        retry_after(response.headers()),
+                        &route.config.retry,
+                    );
+                }
                 let body = error_body(response).await;
                 let detail = diagnostics::upstream::error_detail(
                     &body,
@@ -649,11 +603,19 @@ pub(super) async fn forward(
                     "images_http",
                     &detail,
                 );
+                if rejection::denied(status, &body) {
+                    attempt.outcome = Some(false);
+                    attempt.record_request = true;
+                    return error_response(status, "upstream denied the image request");
+                }
                 let unavailable = unsupported(status, &body);
                 if unavailable {
                     attempt.evidence(Support::Unsupported);
                 }
-                if !unavailable && status_affects_circuit(status) {
+                if !unavailable
+                    && status != StatusCode::TOO_MANY_REQUESTS
+                    && status_affects_circuit(status)
+                {
                     mark_failure(&state, attempt.target.config.id, &route.config.retry);
                 }
                 attempt.outcome = Some(false);
@@ -778,6 +740,9 @@ pub(super) async fn forward(
         attempt.record_request = true;
     } else {
         record_request(&state, false, None);
+    }
+    if let Some(wait) = rate_limit::all_limited(&state, &route.targets) {
+        return rate_limit::limited_response(wait);
     }
     if capacity_skipped && attempts == 0 {
         return capacity_response();

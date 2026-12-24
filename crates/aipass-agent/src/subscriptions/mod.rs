@@ -1,4 +1,4 @@
-//! Native subscription transports. No downloaded code or interpreter is executed.
+//! Rust subscription transports and explicitly trusted local provider subprocesses.
 //! Wire transformations live in aipass-proxy-conversion; this module owns account
 //! authentication, HTTP, cancellation, and durable credential rotation.
 use aipass_crypto::SecretString;
@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 
 mod allowance;
 mod antigravity;
+pub(crate) mod binding;
 mod cline;
 mod device;
 mod gateways;
@@ -30,6 +31,8 @@ mod minimax;
 mod opencode;
 mod plan_quota;
 mod plans;
+mod plugin;
+pub(crate) use plugin::verify_plugin;
 mod trae;
 use allowance::timestamp;
 pub(crate) mod cli_accounts;
@@ -60,8 +63,12 @@ pub(super) struct Operation {
     input: mpsc::Sender<Value>,
     cancel: watch::Sender<bool>,
     pub canceled: AtomicBool,
+    completion: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 impl Operation {
+    pub(crate) fn running(&self) -> bool {
+        !self.input.is_closed()
+    }
     pub fn send(&self, value: &Value) -> Result<()> {
         // A canceled caller still owes the durable credential ACK. All other
         // messages stop immediately, so no generation starts after cancellation.
@@ -73,6 +80,11 @@ impl Operation {
         self.input
             .try_send(value.clone())
             .map_err(|_| "subscription operation closed or busy".into())
+    }
+    pub(crate) fn wait_for_plugin_exit(&self, deadline: std::time::Instant) {
+        if let Some(rx) = self.completion.as_ref().and_then(|rx| rx.lock().ok()) {
+            let _ = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+        }
     }
     pub fn kill(&self) {
         self.canceled.store(true, Ordering::Release);
@@ -90,6 +102,20 @@ pub(super) struct Adapter {
 }
 impl Adapter {
     pub fn start(proxy: Option<&UpstreamProxyConfig>) -> Result<Self> {
+        Self::start_with_plugin(proxy, None)
+    }
+    pub fn start_with_plugin(
+        proxy: Option<&UpstreamProxyConfig>,
+        plugin: Option<crate::provider_plugins::Launch>,
+    ) -> Result<Self> {
+        Self::start_with_history(proxy, plugin, None)
+    }
+    pub(crate) fn start_with_history(
+        proxy: Option<&UpstreamProxyConfig>,
+        plugin: Option<crate::provider_plugins::Launch>,
+        devin_history: Option<devin::history::History>,
+    ) -> Result<Self> {
+        let (finished, completion) = plugin.as_ref().map(|_| std::sync::mpsc::channel()).unzip();
         let client = transport(proxy)?;
         let (input, rx) = mpsc::channel(8);
         let (tx, output) = mpsc::channel(8);
@@ -125,15 +151,26 @@ impl Adapter {
                         feedback: Default::default(),
                         policy: Default::default(),
                         history_owner: None,
+                        devin_history,
                         session_binding: String::new(),
                         cancellation: cancelled.clone(),
                         refreshing,
                         generating,
                     };
-                    if let Err(message) =
-                        run_cancellable(context.run(), cancelled, refresh_phase, generation_phase)
+                    let result = match plugin {
+                        Some(plugin) => plugin::run(&mut context, plugin, cancelled).await,
+                        None => {
+                            run_cancellable(
+                                context.run(),
+                                cancelled,
+                                refresh_phase,
+                                generation_phase,
+                            )
                             .await
-                    {
+                        }
+                    };
+                    drop(finished);
+                    if let Err(message) = result {
                         let _ = tx.send(json!({"type":"error","message":message})).await;
                     }
                 });
@@ -142,6 +179,7 @@ impl Adapter {
         Ok(Self {
             process: Arc::new(Operation {
                 input,
+                completion: completion.map(std::sync::Mutex::new),
                 cancel,
                 canceled: AtomicBool::new(false),
             }),
@@ -184,6 +222,7 @@ struct Context {
     feedback: feedback::Feedback,
     policy: aipass_agent_protocol::SubscriptionPolicy,
     history_owner: Option<uuid::Uuid>,
+    devin_history: Option<devin::history::History>,
     session_binding: String,
     cancellation: watch::Receiver<bool>,
     refreshing: watch::Sender<bool>,
@@ -409,8 +448,12 @@ impl Context {
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                if matches!(self.provider.as_str(), "qoder" | "qoder-cn") {
-                    // Qoder derives a stable fallback from the request's opening.
+                if matches!(
+                    self.provider.as_str(),
+                    "qoder" | "qoder-cn" | "devin" | "cursor"
+                ) {
+                    // Qoder derives an opening key. Devin and Cursor identify
+                    // anonymous continuations by their issued tool call IDs.
                     String::new()
                 } else {
                     uuid::Uuid::new_v4().to_string()
@@ -582,17 +625,18 @@ impl Context {
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|v| json!([k.as_str(), v])))
             .collect();
-        if status == 401 {
-            let mut stream = response.bytes_stream();
-            let mut body = Vec::new();
-            while let Some(bytes) = stream.next().await {
-                let bytes = bytes.map_err(|_| "subscription response interrupted")?;
-                if body.len() + bytes.len() > 64 * 1024 {
-                    return Err("subscription error exceeds limit".into());
-                }
-                body.extend_from_slice(&bytes);
-            }
-            let _ = self.refused(&body).await;
+        if status == 401
+            || (status == 400 && matches!(self.provider.as_str(), "qoder" | "qoder-cn"))
+        {
+            let body = read_bytes(response, 64 * 1024).await?;
+            let status = if status == 401 {
+                let _ = self.refused(&body).await;
+                status
+            } else if qoder::refused_content(&body) {
+                406
+            } else {
+                status
+            };
             self.headers(status, json!(headers)).await?;
             self.data(&body).await?;
             return self.emit(json!({"type":"end"})).await;

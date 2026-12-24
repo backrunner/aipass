@@ -131,8 +131,9 @@ pub(crate) fn swap_id_prefix(id: &str, from_prefix: &str, to_prefix: &str) -> St
 /// AM stop_reason -> CC finish_reason.
 pub(crate) fn am_stop_to_cc_finish(stop_reason: Option<&str>) -> &'static str {
     match stop_reason {
-        Some("max_tokens") => "length",
+        Some("max_tokens" | "model_context_window_exceeded") => "length",
         Some("tool_use") => "tool_calls",
+        Some("refusal") => "content_filter",
         _ => "stop",
     }
 }
@@ -141,8 +142,17 @@ pub(crate) fn am_stop_to_cc_finish(stop_reason: Option<&str>) -> &'static str {
 pub(crate) fn cc_finish_to_am_stop(finish_reason: Option<&str>, has_tools: bool) -> &'static str {
     match finish_reason {
         Some("length") => "max_tokens",
+        Some("content_filter") => "refusal",
         _ if has_tools => "tool_use",
         _ => "end_turn",
+    }
+}
+
+pub(crate) fn am_incomplete_reason(stop_reason: Option<&str>) -> Option<&'static str> {
+    match stop_reason {
+        Some("max_tokens" | "model_context_window_exceeded") => Some("max_output_tokens"),
+        Some("refusal") => Some("content_filter"),
+        _ => None,
     }
 }
 
@@ -327,7 +337,7 @@ fn am_to_rs(payload: Value) -> Result<Value, ConversionError> {
         }));
     }
 
-    let maxed = src.get("stop_reason").and_then(Value::as_str) == Some("max_tokens");
+    let incomplete = am_incomplete_reason(src.get("stop_reason").and_then(Value::as_str));
     let id = src.get("id").and_then(Value::as_str).unwrap_or("msg_conv");
     let mut response = Map::new();
     response.insert("id".into(), json!(swap_id_prefix(id, "msg_", "resp_")));
@@ -335,13 +345,14 @@ fn am_to_rs(payload: Value) -> Result<Value, ConversionError> {
     response.insert("created_at".into(), json!(unix_now()));
     response.insert(
         "status".into(),
-        json!(if maxed { "incomplete" } else { "completed" }),
+        json!(if incomplete.is_some() {
+            "incomplete"
+        } else {
+            "completed"
+        }),
     );
-    if maxed {
-        response.insert(
-            "incomplete_details".into(),
-            json!({"reason": "max_output_tokens"}),
-        );
+    if let Some(reason) = incomplete {
+        response.insert("incomplete_details".into(), json!({"reason": reason}));
     }
     response.insert(
         "model".into(),
@@ -420,13 +431,19 @@ fn cc_to_am(payload: Value) -> Result<Value, ConversionError> {
         .and_then(Value::as_str)
         .unwrap_or("chatcmpl_conv");
     let has_tools = content.iter().any(|block| block["type"] == "tool_use");
+    let finish = choice.get("finish_reason").and_then(Value::as_str);
+    let stop = if refusal.is_some() && finish == Some("stop") {
+        "refusal"
+    } else {
+        cc_finish_to_am_stop(finish, has_tools)
+    };
     Ok(json!({
         "id": swap_id_prefix(id, "chatcmpl_", "msg_"),
         "type": "message",
         "role": "assistant",
         "model": src.get("model").cloned().unwrap_or(Value::Null),
         "content": content,
-        "stop_reason": if refusal.is_some() {"refusal"}else{cc_finish_to_am_stop(choice.get("finish_reason").and_then(Value::as_str), has_tools)},
+        "stop_reason": stop,
         "stop_sequence": Value::Null,
         "usage": openai_usage_to_am(src.get("usage"), "prompt_tokens", "prompt_tokens_details"),
     }))
@@ -508,7 +525,14 @@ fn rs_to_am(payload: Value) -> Result<Value, ConversionError> {
     }
 
     let incomplete = src.get("status").and_then(Value::as_str) == Some("incomplete");
-    let stop_reason = if incomplete {
+    let stop_reason = if incomplete
+        && payload
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            == Some("content_filter")
+    {
+        "refusal"
+    } else if incomplete {
         "max_tokens"
     } else if saw_tool {
         "tool_use"
@@ -625,7 +649,7 @@ mod tests {
             ("stop", "end_turn"),
             ("length", "max_tokens"),
             ("tool_calls", "tool_use"),
-            ("content_filter", "end_turn"),
+            ("content_filter", "refusal"),
         ] {
             let out = cc_to_am(json!({
                 "id": "chatcmpl_1", "model": "m",

@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod history;
 pub(crate) mod identity;
 mod quota;
 use sha2::{Digest, Sha256};
@@ -216,13 +217,29 @@ async fn model_cost_tiers(c: &Context) -> Result<std::collections::BTreeMap<Stri
     models::cost_tiers(&read_bytes(response, LIMIT).await?)
 }
 
-pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<()> {
-    use aipass_proxy_conversion::providers::devin::{request, variant, DevinStream};
+pub(super) async fn generate(c: &mut Context, m: &Value, mut body: Value) -> Result<()> {
+    use aipass_proxy_conversion::providers::devin::{request_with_history, variant, DevinStream};
     let fallback: Value = serde_json::from_str(include_str!("devin_families.json"))
         .map_err(|_| "invalid Devin model metadata")?;
     let families = m.get("devin_families").unwrap_or(&fallback);
     let uid = variant(families, s(&body, "model"), s(&body, "reasoning_effort"));
-    let req = request(&body, &uid, c.token()?, vendor_platform())?;
+    let mut steps = Default::default();
+    let mut converter = DevinStream::new(s(&body, "model"), &format!("chatcmpl-{}", hex_id()));
+    if let Some(history) = &c.devin_history {
+        let owner = c.history_owner.ok_or("Devin account binding missing")?;
+        if c.session_binding.is_empty() {
+            return Err("Devin account binding missing".into());
+        }
+        steps = match history.restore(&mut body, owner, &c.session_binding, &c.session, &uid) {
+            Ok(steps) => steps,
+            Err(_) => return c.emit(json!({"type":"devin_history_rejected"})).await,
+        };
+        if uid.to_ascii_lowercase().contains("gemini") {
+            let ticket = history.begin(owner, &c.session_binding, &c.session, &uid)?;
+            converter.capture_turn(ticket.id, move |turn| ticket.complete(turn));
+        }
+    }
+    let req = request_with_history(&body, &uid, c.token()?, vendor_platform(), &steps)?;
     let response = send(
         c.client
             .post(format!(
@@ -235,6 +252,5 @@ pub(super) async fn generate(c: &mut Context, m: &Value, body: Value) -> Result<
             .body(req),
     )
     .await?;
-    let mut converter = DevinStream::new(s(&body, "model"), &format!("chatcmpl-{}", hex_id()));
     c.converted(response, &mut converter).await
 }

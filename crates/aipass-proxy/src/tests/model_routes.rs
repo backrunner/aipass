@@ -88,7 +88,7 @@ fn api_refusal_falls_back_to_subscription_using_its_bound_model() {
     let (a, upstream) = mock_upstream(
         "403 Forbidden",
         "application/json",
-        "{\"error\":\"balance\"}".into(),
+        "{\"error\":{\"code\":\"balance_exhausted\"}}".into(),
     );
     let mut api = test_target(format!("http://{a}"), 0);
     api.config.protocol = Some(ProxyProtocol::OpenAiChatCompletions);
