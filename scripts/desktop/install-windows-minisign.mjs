@@ -3,12 +3,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 assert.equal(process.platform, "win32");
 assert.ok(["x64", "arm64"].includes(process.arch), "Unsupported Windows architecture");
 const directory = resolve(process.env.RUNNER_TEMP ?? "target", "aipass-minisign-0.12");
+rmSync(directory, { recursive: true, force: true });
 mkdirSync(directory, { recursive: true });
 const response = await fetch("https://github.com/jedisct1/minisign/releases/download/0.12/minisign-0.12-win64.zip");
 assert.ok(response.ok, `Could not download Minisign: ${response.status}`);
@@ -18,11 +19,7 @@ assert.equal(createHash("sha256").update(bytes).digest("hex"),
   "Checksum mismatch for Minisign");
 const archive = join(directory, "minisign.zip");
 writeFileSync(archive, bytes);
-execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-  "Expand-Archive -LiteralPath $env:AIPASS_MINISIGN_ARCHIVE -DestinationPath $env:AIPASS_MINISIGN_DIRECTORY -Force"], {
-  env: { ...process.env, AIPASS_MINISIGN_ARCHIVE: archive, AIPASS_MINISIGN_DIRECTORY: directory },
-  stdio: "inherit",
-});
+execFileSync("tar.exe", ["-xf", archive, "-C", directory], { stdio: "inherit" });
 const binaryDirectory = join(directory, "minisign-win64", process.arch === "arm64" ? "aarch64" : "x86_64");
 assert.equal(execFileSync(join(binaryDirectory, "minisign.exe"), ["-v"], { encoding: "utf8" }).trim(), "minisign 0.12");
 if (process.env.GITHUB_PATH) appendFileSync(process.env.GITHUB_PATH, `${binaryDirectory}\n`);

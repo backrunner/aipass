@@ -12,35 +12,47 @@ fn executable() -> Result<std::path::PathBuf> {
         .next()
         .ok_or_else(|| "Cursor CLI is not installed".into())
 }
-fn version() -> String {
-    let re = regex::Regex::new(r"^\d{4}\.\d{2}\.\d{2}-[0-9a-f]+$").unwrap();
-    let mut v = VERSION.to_owned();
-    if let Ok(p) = executable().and_then(|p| {
-        p.canonicalize()
-            .map_err(|_| "cannot resolve Cursor CLI".into())
-    }) {
-        if let Some(name) = p
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .filter(|s| re.is_match(s))
-        {
-            if name > v.as_str() {
-                v = name.into();
-            }
-        }
+fn version() -> &'static str {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    {
+        CACHED.get_or_init(|| format!("cli-{VERSION}"))
     }
-    if let Ok(home) = home() {
-        if let Ok(entries) = std::fs::read_dir(home.join(".local/share/cursor-agent/versions")) {
-            for e in entries.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if re.is_match(&n) && n > v {
-                    v = n;
+    #[cfg(not(test))]
+    {
+        CACHED.get_or_init(|| {
+            let mut v = VERSION.to_owned();
+            let re = regex::Regex::new(r"^\d{4}\.\d{2}\.\d{2}-[0-9a-f]+$").unwrap();
+            if let Ok(p) = executable().and_then(|p| {
+                p.canonicalize()
+                    .map_err(|_| "cannot resolve Cursor CLI".into())
+            }) {
+                if let Some(name) = p
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| re.is_match(s))
+                {
+                    if name > v.as_str() {
+                        v = name.into();
+                    }
                 }
             }
-        }
+            if let Ok(home) = home() {
+                if let Ok(entries) =
+                    std::fs::read_dir(home.join(".local/share/cursor-agent/versions"))
+                {
+                    for e in entries.flatten() {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        if re.is_match(&n) && n > v {
+                            v = n;
+                        }
+                    }
+                }
+            }
+            format!("cli-{v}")
+        })
     }
-    format!("cli-{v}")
 }
 fn cursor_timezone() -> String {
     std::env::var("TZ")
@@ -48,20 +60,25 @@ fn cursor_timezone() -> String {
         .map(|s| s.trim().trim_start_matches(':').to_owned())
         .filter(|s| !s.is_empty() && s.contains('/'))
         .or_else(|| {
-            #[cfg(unix)]
-            {
-                std::fs::read_link("/etc/localtime")
-                    .ok()
-                    .and_then(|p| {
-                        let s = p.to_string_lossy().into_owned();
-                        s.split_once("zoneinfo/").map(|(_, tz)| tz.to_owned())
-                    })
-                    .filter(|s| !s.is_empty())
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
+            static SYSTEM_TZ: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            SYSTEM_TZ
+                .get_or_init(|| {
+                    #[cfg(unix)]
+                    {
+                        std::fs::read_link("/etc/localtime")
+                            .ok()
+                            .and_then(|p| {
+                                let s = p.to_string_lossy().into_owned();
+                                s.split_once("zoneinfo/").map(|(_, tz)| tz.to_owned())
+                            })
+                            .filter(|s| !s.is_empty())
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        None
+                    }
+                })
+                .clone()
         })
         .unwrap_or_else(|| "UTC".into())
 }
@@ -130,11 +147,13 @@ fn parse_dpapi_envelope(v: &Value) -> Result<Vec<u8>> {
 
 #[cfg(windows)]
 fn dpapi_unprotect(cipher: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
-    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
-    extern "system" {
-        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    }
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        },
+    };
+    use zeroize::Zeroize;
     let len = u32::try_from(cipher.len()).map_err(|_| "invalid Cursor auth.dpapi length")?;
     let input = CRYPT_INTEGER_BLOB {
         cbData: len,
@@ -149,7 +168,7 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
             &input,
             std::ptr::null_mut(),
             std::ptr::null(),
-            std::ptr::null_mut(),
+            std::ptr::null(),
             std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
@@ -158,15 +177,13 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     if ok == 0 || output.pbData.is_null() {
         return Err("Cursor auth.dpapi could not be unsealed".into());
     }
-    let plain = unsafe {
-        let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
-        let copied = zeroize::Zeroizing::new(slice.to_vec());
-        for byte in slice.iter_mut() {
-            std::ptr::write_volatile(byte, 0);
-        }
-        let _ = LocalFree(output.pbData.cast());
-        copied
-    };
+    let mut plain = zeroize::Zeroizing::new(Vec::new());
+    let slice = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+    plain.extend_from_slice(slice);
+    slice.zeroize();
+    unsafe {
+        LocalFree(output.pbData.cast());
+    }
     Ok(plain)
 }
 
